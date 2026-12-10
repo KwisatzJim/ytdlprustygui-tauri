@@ -856,6 +856,19 @@ async fn check_media_tools() -> Result<(), String> {
     if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
+fn mp3_source_selector(language: Option<&str>) -> String {
+    let fallback = "bestaudio/best";
+    // The language picker uses two-letter codes. Treat unknown saved values
+    // like no preference and keep them out of yt-dlp's selector syntax.
+    let Some(code) = language.filter(|code| {
+        code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic())
+    }) else {
+        return fallback.to_owned();
+    };
+    let filter = format!("[language~='(?i)^{}(?:-|$)']", code.to_ascii_lowercase());
+    format!("bestaudio{filter}/best{filter}/{fallback}")
+}
+
 #[tauri::command]
 async fn download(
     url: String,
@@ -864,6 +877,7 @@ async fn download(
     video_format: Option<String>,
     audio_format: Option<String>,
     audio_quality: Option<AudioQuality>,
+    audio_language: Option<String>,
     subtitles: Option<SubtitleOptions>,
     media_extras: Option<MediaExtras>,
     cookies: Option<CookieOptions>,
@@ -910,7 +924,7 @@ async fn download(
         "audio_only" => {
             cmd.args([
                 "-f",
-                "bestaudio/best",
+                &mp3_source_selector(audio_language.as_deref()),
                 "-x",
                 "--audio-format",
                 "mp3",
@@ -992,7 +1006,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, AudioQuality, Theme};
+    use super::{mp3_source_selector, AppConfig, AudioQuality, Theme};
 
     #[test]
     fn login_shell_path_ignores_startup_noise() {
@@ -1149,6 +1163,15 @@ mod tests {
         assert_eq!(output.lines().count(), 20);
         assert!(output.contains("line 99"));
         assert!(output.contains("invalid:"));
+    }
+
+    #[test]
+    fn mp3_sources_prefer_matching_tracks_then_use_existing_fallback() {
+        for language in [None, Some(""), Some("en]/best")] {
+            assert_eq!(mp3_source_selector(language), "bestaudio/best");
+        }
+        assert_eq!(mp3_source_selector(Some("EN")),
+            "bestaudio[language~='(?i)^en(?:-|$)']/best[language~='(?i)^en(?:-|$)']/bestaudio/best");
     }
 
     #[test]

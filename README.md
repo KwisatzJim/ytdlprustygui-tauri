@@ -23,7 +23,9 @@ A desktop front end for [yt-dlp](https://github.com/yt-dlp/yt-dlp), built with R
 
 **Resolution:** selects the highest available resolution at or below your preference. If all available resolutions are higher, it selects the lowest. You can override the selected format.
 
-**Audio quality:** High is the default. For video downloads, High/Low selects among the available audio formats within the language preference. For MP3, it controls conversion quality using the best available source; it cannot improve the original recording. The saved audio-language preference currently applies to the video format selector, not automatic MP3 downloads.
+**Audio quality:** High is the default. For video downloads, High/Low selects among the available audio formats within the language preference. For MP3, it controls conversion quality using the best available source; it cannot improve the original recording.
+
+**Audio language:** For MP3, each video or playlist item uses the best audio-only track in your chosen language, including regional variants such as Brazilian Portuguese for Portuguese. If only a matching video-with-audio format exists, the app extracts its audio. If a language match is unavailable or you have no preference, yt-dlp uses its usual best audio source.
 
 ## Required tools
 

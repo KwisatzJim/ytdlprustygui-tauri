@@ -412,3 +412,14 @@ test('tabbed layout keeps every application control uniquely addressable', () =>
     assert.equal((html.match(new RegExp(`id="${id}"`, 'g')) || []).length, 1, `${id} should appear once`);
   }
 });
+
+test('audio-only download uses the saved language without fetching formats', async () => {
+  const app = setup('completed');
+  app.run(`document.querySelector = () => ({ value: 'audio_only' })`);
+  await app.run(`saveConfig({ preferred_audio_language: 'es' })`);
+  await app.run('startDownload()');
+  const request = app.calls.find(call => call.command === 'download').args;
+  assert.equal(request.audioLanguage, 'es');
+  assert.equal(request.audioFormat, null);
+  assert.equal(app.calls.some(call => call.command === 'fetch_formats'), false);
+});
