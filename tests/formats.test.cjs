@@ -528,3 +528,14 @@ test('startup hydration does not erase output-folder text typed before blur', as
   assert.equal(saved.length, 1);
   assert.equal(saved[0].output_dir, '/tmp/typing draft');
 });
+
+test('audio-only download uses the saved language without fetching formats', async () => {
+  const app = setup('completed');
+  app.run(`document.querySelector = () => ({ value: 'audio_only' })`);
+  await app.run(`saveConfig({ preferred_audio_language: 'es' })`);
+  await app.run('startDownload()');
+  const request = app.calls.find(call => call.command === 'download').args;
+  assert.equal(request.audioLanguage, 'es');
+  assert.equal(request.audioFormat, null);
+  assert.equal(app.calls.some(call => call.command === 'fetch_formats'), false);
+});
