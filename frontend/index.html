@@ -85,6 +85,8 @@
     <div id="options-panel" class="tab-panel" role="tabpanel" aria-labelledby="options-tab" hidden>
       <div class="panel">
         <h2>Quality preferences</h2>
+        <p id="config-status" class="compact-hint var-err" role="status" aria-live="polite" hidden></p>
+        <button id="retry-config-save" type="button" hidden>Retry Save</button>
         <section class="row">
           <label for="preferred-video-resolution">Video Resolution</label>
           <select id="preferred-video-resolution" title="Selects the highest available resolution at or below your preference. You can override the selection after fetching formats.">
