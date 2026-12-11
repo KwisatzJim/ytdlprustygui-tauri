@@ -3,10 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-function setup(downloadResult, cancelResult, dependencies = []) {
+function setup(downloadResult, cancelResult, dependencies = [], config = {}) {
   const elements = new Map();
   const calls = [];
-  let resolveFetch, rejectFetch;
+  let resolveFetch, rejectFetch, start;
   const pending = new Promise((resolve, reject) => {
     resolveFetch = resolve;
     rejectFetch = reject;
@@ -14,6 +14,7 @@ function setup(downloadResult, cancelResult, dependencies = []) {
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, {
       id, value: '', innerHTML: '', style: {}, parentElement: { style: {} }, dataset: {},
+      listeners: {}, addEventListener(event, listener) { this.listeners[event] = listener; },
       classList: { toggle() {} }, setAttribute() {},
       appendChild(option) { this.value ||= option.value; },
     });
@@ -24,6 +25,8 @@ function setup(downloadResult, cancelResult, dependencies = []) {
   const context = vm.createContext({
     window: { __TAURI__: { core: { Channel: class {}, invoke: async (command, args) => {
       calls.push({ command, args });
+      if (command === 'load_config') return config.load?.();
+      if (command === 'save_config') return config.save?.(args.config);
       if (command === 'fetch_formats') return pending;
       if (command === 'download') return typeof downloadResult === 'function' ? downloadResult(args) : downloadResult;
       if (command === 'cancel_download') return cancelResult;
@@ -31,8 +34,9 @@ function setup(downloadResult, cancelResult, dependencies = []) {
       if (command === 'update_ytdlp') return { previousVersion: '2026.08.19', currentVersion: '2026.09.01', message: 'updated' };
       if (command === 'open_output_folder') return undefined;
       if (command === 'plugin:clipboard-manager|read_text') return 'https://example.com/b';
-    } } }, addEventListener() {} },
+    } } }, addEventListener(event, listener) { if (event === 'DOMContentLoaded') start = listener; } },
     document: {
+      documentElement: { dataset: {} },
       getElementById: element,
       querySelector: () => ({ value: 'video_audio' }),
       querySelectorAll: selector => selector === '.tab-panel'
@@ -45,7 +49,7 @@ function setup(downloadResult, cancelResult, dependencies = []) {
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
   });
   vm.runInContext(fs.readFileSync('frontend/main.js', 'utf8'), context);
-  return { element, calls, resolveFetch, rejectFetch, run: code => vm.runInContext(code, context) };
+  return { element, calls, resolveFetch, rejectFetch, start: () => start(), run: code => vm.runInContext(code, context) };
 }
 const formats = { video: [{ id: '137', resolution: '1920x1080' }], audio: [{ id: '140' }] };
 
@@ -411,4 +415,116 @@ test('tabbed layout keeps every application control uniquely addressable', () =>
   for (const id of ['download-panel', 'options-panel', 'url', 'output-dir', 'subtitle-section', 'cookie-source', 'queue-list', 'status']) {
     assert.equal((html.match(new RegExp(`id="${id}"`, 'g')) || []).length, 1, `${id} should appear once`);
   }
+});
+
+test('a format timeout returns the spinner and controls to their idle state', async () => {
+  const app = setup();
+  const result = app.run('fetchFormats()');
+  assert.equal(app.element('fetch-btn').disabled, true);
+  app.rejectFetch('Format lookup timed out. Try fetching formats again.');
+  await result;
+  assert.match(app.element('status').textContent, /timed out/);
+  assert.equal(app.element('fetch-btn').disabled, false);
+  assert.equal(app.element('download-btn').disabled, false);
+  assert.equal(app.element('spinner').style.display, 'none');
+});
+
+test('concurrent settings edits are saved serially without losing the latest values', async () => {
+  let releaseFirst;
+  let startFirst;
+  const firstStarted = new Promise(resolve => { startFirst = resolve; });
+  const firstWait = new Promise(resolve => { releaseFirst = resolve; });
+  const saved = [];
+  const app = setup(undefined, undefined, [], {
+    async save(config) {
+      saved.push([config.theme, config.preferred_audio_quality]);
+      if (saved.length === 1) {
+        startFirst();
+        await firstWait;
+      }
+    },
+  });
+  const first = app.run("saveConfig({ theme: 'dark' })");
+  await firstStarted;
+  const second = app.run("saveConfig({ preferred_audio_quality: 'low' })");
+  await Promise.resolve();
+  assert.deepEqual(saved, [['dark', 'high']]);
+  releaseFirst();
+  await Promise.all([first, second]);
+  assert.deepEqual(saved, [['dark', 'high'], ['dark', 'low']]);
+});
+
+test('Options shows save failures, then clears the error after retry', async () => {
+  let attempts = 0;
+  const app = setup(undefined, undefined, [], {
+    save() {
+      if (++attempts === 1) throw new Error('disk full');
+    },
+  });
+  await app.run("saveConfig({ theme: 'dark' })");
+  assert.match(app.element('config-status').textContent, /disk full/);
+  assert.equal(app.element('config-status').hidden, false);
+  assert.equal(app.element('retry-config-save').hidden, false);
+  await app.run('saveConfig({})');
+  assert.equal(app.element('config-status').hidden, true);
+  assert.equal(app.element('retry-config-save').hidden, true);
+});
+
+test('a load failure remains visible and stops the app from overwriting saved preferences', async () => {
+  const app = setup(undefined, undefined, [], {
+    load() { throw new Error('invalid JSON'); },
+  });
+  await app.run('configReady = loadConfig()');
+  await app.run("saveConfig({ theme: 'dark' })");
+  assert.match(app.element('config-status').textContent, /session only/);
+  assert.match(app.element('config-status').textContent, /invalid JSON/);
+  assert.equal(app.element('retry-config-save').hidden, true);
+  assert.equal(app.calls.some(call => call.command === 'save_config'), false);
+  assert.equal(app.run('state.config.theme'), 'dark');
+});
+
+test('early preferences survive a slow startup read and merge with saved settings', async () => {
+  let finishLoad;
+  const waiting = new Promise(resolve => { finishLoad = resolve; });
+  const saved = [];
+  const app = setup(undefined, undefined, [], {
+    load: () => waiting,
+    save: config => saved.push(config),
+  });
+  const read = app.run('configReady = loadConfig()');
+  const early = app.run("saveConfig({ theme: 'light', output_dir: '' })");
+  finishLoad({
+    theme: 'dark', output_dir: '/tmp/previous', preferred_audio_language: 'es',
+    automatic_ytdlp_updates: false,
+  });
+  await Promise.all([read, early]);
+  assert.equal(app.element('theme').value, 'light');
+  assert.equal(app.element('output-dir').value, '');
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].theme, 'light');
+  assert.equal(saved[0].preferred_audio_language, 'es');
+  assert.equal(saved[0].output_dir, '');
+});
+
+test('startup hydration does not erase output-folder text typed before blur', async () => {
+  let finishLoad;
+  const waiting = new Promise(resolve => { finishLoad = resolve; });
+  const saved = [];
+  const app = setup(undefined, undefined, [], {
+    load: () => waiting,
+    save: config => saved.push(config),
+  });
+  app.start();
+  const folder = app.element('output-dir');
+  folder.value = '/tmp/typing draft ';
+  folder.listeners.input({ target: folder });
+  finishLoad({ output_dir: '/tmp/saved', automatic_ytdlp_updates: false });
+  await app.run('configReady');
+  assert.equal(folder.value, '/tmp/typing draft ');
+  assert.equal(saved.length, 0);
+
+  folder.listeners.change({ target: folder });
+  await app.run('configSaveTail');
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].output_dir, '/tmp/typing draft');
 });

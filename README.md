@@ -84,7 +84,9 @@ The frontend is plain HTML, CSS, and JavaScript; no `npm install` or frontend bu
 4. Click **Add to Queue** and watch the status. Video and audio transfers may report separate percentages; merging or conversion can continue after a transfer reaches 100%. After completion, use **Open Downloads Folder** to reveal the result.
 5. Use **Cancel Download** to stop an active download. Partial files remain; retrying the same URL, folder, and formats may resume the transfer where yt-dlp supports it.
 
-Changing the URL clears previously fetched formats. Format tables start collapsed and can be expanded for more detail. The window grows downward as controls appear, up to the available screen space; longer content remains scrollable.
+Changing the URL clears previously fetched formats. If a format lookup stalls, the app stops it after 45 seconds and makes the controls available again. Format tables start collapsed and can be expanded for more detail. The window grows downward as controls appear, up to the available screen space; longer content remains scrollable.
+
+Options reports when preferences cannot be read or saved. Use **Retry Save** after resolving a save error. If preferences could not be read at startup, changes stay active for the current session and the app preserves the existing file.
 
 ### Playlist limitations
 

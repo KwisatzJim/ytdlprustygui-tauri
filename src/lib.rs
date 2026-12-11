@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::{fs, io, path::Path, process::{Output, Stdio}};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tauri::Manager;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -212,22 +214,55 @@ fn config_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(dir.join("config.json"))
 }
 
+fn load_config_file(path: &Path) -> Result<AppConfig, String> {
+    match fs::read_to_string(path) {
+        Ok(data) => serde_json::from_str(&data).map_err(|e| format!("Failed to parse config: {e}")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(AppConfig::default()),
+        Err(error) => Err(format!("Failed to read config: {error}")),
+    }
+}
+
 #[tauri::command]
 fn load_config(app: tauri::AppHandle) -> Result<AppConfig, String> {
-    let path = config_path(&app)?;
-    if !path.exists() {
-        return Ok(AppConfig::default());
+    load_config_file(&config_path(&app)?)
+}
+
+fn save_config_file(path: &Path, config: &AppConfig) -> Result<(), String> {
+    use std::io::Write;
+
+    let data = serde_json::to_vec_pretty(config)
+        .map_err(|e| format!("Failed to serialize config: {e}"))?;
+    static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    let data = fs::read_to_string(&path).map_err(|e| format!("Failed to read config: {e}"))?;
-    serde_json::from_str(&data).map_err(|e| format!("Failed to parse config: {e}"))
+    let (temporary, mut file) = loop {
+        let id = NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_file_name(format!(".config-{}-{id}.tmp", std::process::id()));
+        match options.open(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Failed to stage config: {error}")),
+        }
+    };
+
+    let written = file.write_all(&data).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, path));
+    if let Err(error) = result {
+        let _ = fs::remove_file(temporary);
+        return Err(format!("Failed to save config: {error}"));
+    }
+    Ok(())
 }
 
 #[tauri::command]
 fn save_config(app: tauri::AppHandle, config: AppConfig) -> Result<(), String> {
-    let path = config_path(&app)?;
-    let data = serde_json::to_string_pretty(&config)
-        .map_err(|e| format!("Failed to serialize config: {e}"))?;
-    fs::write(&path, data).map_err(|e| format!("Failed to write config: {e}"))
+    save_config_file(&config_path(&app)?, &config)
 }
 
 /// AppImages set PYTHONHOME/PYTHONPATH/LD_LIBRARY_PATH (and a few others) so
@@ -585,6 +620,79 @@ fn build_description(f: &YtDlpFormat, is_video: bool, is_audio: bool) -> String 
     parts.join(", ")
 }
 
+struct FormatProbeLimits {
+    timeout: Duration,
+    metadata_bytes: usize,
+    diagnostic_bytes: usize,
+}
+
+const FORMAT_PROBE_LIMITS: FormatProbeLimits = FormatProbeLimits {
+    timeout: Duration::from_secs(45),
+    metadata_bytes: 16 * 1024 * 1024,
+    diagnostic_bytes: 128 * 1024,
+};
+
+async fn read_format_pipe(
+    reader: impl AsyncRead + Unpin,
+    limit: usize,
+    name: &str,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader.take((limit + 1) as u64).read_to_end(&mut bytes).await
+        .map_err(|error| format!("Could not read yt-dlp {name}: {error}"))?;
+    if bytes.len() > limit {
+        return Err(format!("yt-dlp {name} exceeded the format lookup size limit."));
+    }
+    Ok(bytes)
+}
+
+async fn run_format_probe(
+    mut command: tokio::process::Command,
+    limits: FormatProbeLimits,
+) -> Result<Output, String> {
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("Failed to execute yt-dlp: {error}"))?;
+    let pid = child.id().ok_or("Format lookup process ID is unavailable")?;
+    let stdout = child.stdout.take().ok_or("Format lookup output pipe is unavailable")?;
+    let stderr = child.stderr.take().ok_or("Format lookup error pipe is unavailable")?;
+    // Reap after both pipes close so the leader's PID cannot be reused while
+    // an inherited pipe still keeps its process group in use.
+    let output = tokio::time::timeout(limits.timeout, async {
+        let (stdout, stderr) = tokio::try_join!(
+            read_format_pipe(stdout, limits.metadata_bytes, "format metadata"),
+            read_format_pipe(stderr, limits.diagnostic_bytes, "diagnostics"),
+        )?;
+        let status = child.wait().await.map_err(|error| format!("Failed to wait for yt-dlp: {error}"))?;
+        Ok::<_, String>(Output { status, stdout, stderr })
+    }).await;
+
+    let reason = match output {
+        Ok(Ok(output)) => return Ok(output),
+        Ok(Err(error)) => error,
+        Err(_) => format!("Format lookup timed out after {} seconds. Try fetching formats again.", limits.timeout.as_secs()),
+    };
+    let stopped = tokio::time::timeout(Duration::from_secs(2), async {
+        if let Err(error) = stop_ytdlp_tree(pid).await {
+            let _ = child.kill().await;
+            return Err(error);
+        }
+        child.wait().await.map_err(|error| format!("Could not finish stopping yt-dlp: {error}"))?;
+        Ok(())
+    }).await;
+    match stopped {
+        Ok(Ok(())) => Err(reason),
+        Ok(Err(error)) => Err(format!("{reason} {error}")),
+        Err(_) => Err(format!("{reason} yt-dlp did not stop promptly.")),
+    }
+}
+
 #[tauri::command]
 async fn fetch_formats(url: String, cookies: Option<CookieOptions>) -> Result<FormatsResult, String> {
     let url = url.trim().to_string();
@@ -603,11 +711,8 @@ async fn fetch_formats(url: String, cookies: Option<CookieOptions>) -> Result<Fo
     let mut command = tokio::process::Command::new("yt-dlp");
     command.strip_appimage_env();
     command.args(cookie_args(cookies.as_ref())?);
-    let output = command
-        .args(["--no-warnings", "--no-playlist", "-J", &url])
-        .output()
-        .await
-        .map_err(|e| format!("Failed to execute yt-dlp: {e}"))?;
+    command.args(["--no-warnings", "--no-playlist", "-J", "--", &url]);
+    let output = run_format_probe(command, FORMAT_PROBE_LIMITS).await?;
 
     if !output.status.success() {
         return Err(explain_cookie_error(
@@ -755,7 +860,7 @@ fn cancel_download(download_id: String, downloads: tauri::State<'_, DownloadStat
 #[serde(rename_all = "snake_case")]
 enum DownloadOutcome { Completed, Cancelled }
 
-async fn stop_download_tree(pid: u32) -> Result<(), String> {
+async fn stop_ytdlp_tree(pid: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
         let group = i32::try_from(pid).map_err(|_| "Invalid download process ID")?;
@@ -765,7 +870,7 @@ async fn stop_download_tree(pid: u32) -> Result<(), String> {
         if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(format!("Could not stop download: {error}"));
+                return Err(format!("Could not stop yt-dlp: {error}"));
             }
         }
         Ok(())
@@ -775,9 +880,9 @@ async fn stop_download_tree(pid: u32) -> Result<(), String> {
         let system_root = std::env::var_os("SystemRoot").ok_or("Windows system directory is unavailable")?;
         let output = tokio::process::Command::new(std::path::PathBuf::from(system_root).join("System32/taskkill.exe"))
             .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output().await.map_err(|e| format!("Could not stop download: {e}"))?;
+            .output().await.map_err(|e| format!("Could not stop yt-dlp: {e}"))?;
         if output.status.success() { Ok(()) } else {
-            Err(format!("Could not stop download: {}", String::from_utf8_lossy(&output.stderr)))
+            Err(format!("Could not stop yt-dlp: {}", String::from_utf8_lossy(&output.stderr)))
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -814,7 +919,7 @@ async fn run_download(
         } => None,
     };
     let Some((stdout, stderr, status)) = finished else {
-        stop_download_tree(pid).await?;
+        stop_ytdlp_tree(pid).await?;
         child.wait().await.map_err(|e| format!("Failed to finish cancellation: {e}"))?;
         return Ok(DownloadOutcome::Cancelled);
     };
@@ -904,6 +1009,7 @@ async fn download(
                 &format!("{output_dir}/%(title)s.%(ext)s"),
                 "--merge-output-format",
                 "mp4",
+                "--",
                 &url,
             ]);
         }
@@ -918,6 +1024,7 @@ async fn download(
                 audio_quality.unwrap_or_default().mp3_quality(),
                 "-o",
                 &format!("{output_dir}/%(title)s.%(ext)s"),
+                "--",
                 &url,
             ]);
         }
@@ -993,6 +1100,112 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{AppConfig, AudioQuality, Theme};
+
+    struct FixtureDirectory(std::path::PathBuf);
+
+    impl FixtureDirectory {
+        fn new(name: &str) -> Self {
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("rustygui-{name}-{}-{timestamp}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for FixtureDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_probe_captures_both_pipes_within_the_limits() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", "printf '{\"formats\":[]}'; printf 'fixture diagnostic' >&2; exit 5"]);
+        let output = super::run_format_probe(command, super::FORMAT_PROBE_LIMITS).await.unwrap();
+        assert_eq!(output.status.code(), Some(5));
+        assert_eq!(output.stdout, br#"{"formats":[]}"#);
+        assert_eq!(output.stderr, b"fixture diagnostic");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_probe_rejects_excess_metadata_or_diagnostics() {
+        for (script, expected) in [
+            ("printf 'too much metadata'; exec /bin/sleep 30", "format metadata"),
+            ("printf 'too many diagnostics' >&2; exec /bin/sleep 30", "diagnostics"),
+        ] {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command.args(["-c", script]);
+            let limits = super::FormatProbeLimits {
+                timeout: std::time::Duration::from_secs(10),
+                metadata_bytes: 8,
+                diagnostic_bytes: 8,
+            };
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                super::run_format_probe(command, limits),
+            ).await.expect("overflow should end the lookup promptly").unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("size limit"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_probe_times_out_and_stops_the_child_after_its_leader_exits() {
+        use std::time::Duration;
+        let fixture = FixtureDirectory::new("probe");
+        let child_pid = fixture.0.join("child.pid");
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", r#"/bin/sleep 30 & printf '%s' "$!" > "$1"; exit 0"#, "--"])
+            .arg(&child_pid);
+        let limits = super::FormatProbeLimits {
+            timeout: Duration::from_millis(500),
+            ..super::FORMAT_PROBE_LIMITS
+        };
+        let error = tokio::time::timeout(Duration::from_secs(4), super::run_format_probe(command, limits))
+            .await.expect("lookup should return with descendant holding the pipes").unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        let pid = std::fs::read_to_string(child_pid).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let output = tokio::process::Command::new("/bin/ps")
+                    .args(["-p", &pid, "-o", "stat="]).output().await.unwrap();
+                let state = String::from_utf8_lossy(&output.stdout);
+                if !output.status.success() || state.trim().starts_with('Z') {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("the process group must stop");
+    }
+
+    #[test]
+    fn configuration_publication_replaces_complete_snapshots_and_cleans_failed_staging() {
+        let fixture = FixtureDirectory::new("config");
+        let path = fixture.0.join("config.json");
+        let config = AppConfig { theme: Theme::Dark, ..AppConfig::default() };
+        super::save_config_file(&path, &config).unwrap();
+        let replacement = AppConfig { theme: Theme::Light, ..config };
+        super::save_config_file(&path, &replacement).unwrap();
+        assert_eq!(super::load_config_file(&path).unwrap().theme, Theme::Light);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let backup = fixture.0.join("previous.json");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(super::save_config_file(&path, &replacement).is_err());
+        assert_eq!(super::load_config_file(&backup).unwrap().theme, Theme::Light);
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 2);
+    }
 
     #[test]
     fn login_shell_path_ignores_startup_noise() {

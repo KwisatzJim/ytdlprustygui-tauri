@@ -16,12 +16,20 @@ const state = {
   config: { output_dir: "", preferred_audio_language: null, preferred_video_resolution: null, preferred_audio_quality: "high", theme: "system", automatic_ytdlp_updates: true, last_ytdlp_update_check: null },
 };
 
+let configReady = Promise.resolve();
+let configSaveTail = Promise.resolve();
+let configLoading = false;
+let configLoadFailed = false;
+let startupPreferenceEdits = {};
+let startupOutputDraft = false;
+
 window.addEventListener("DOMContentLoaded", () => {
   checkDependencies();
-  loadConfig();
+  configReady = loadConfig();
   document.querySelectorAll("[data-tab]").forEach((button) => {
     button.addEventListener("click", () => switchTab(button.dataset.tab));
   });
+  document.getElementById("retry-config-save").addEventListener("click", () => saveConfig({}));
   document.getElementById("theme").addEventListener("change", (e) => {
     applyTheme(e.target.value);
     saveConfig({ theme: e.target.value });
@@ -56,6 +64,9 @@ window.addEventListener("DOMContentLoaded", () => {
   document
     .querySelectorAll('input[name="download-type"]')
     .forEach((el) => el.addEventListener("change", updateDownloadTypeUI));
+  document.getElementById("output-dir").addEventListener("input", () => {
+    if (configLoading) startupOutputDraft = true;
+  });
   document.getElementById("output-dir").addEventListener("change", (e) => {
     state.completedOutputDir = null;
     document.getElementById("open-folder-btn").style.display = "none";
@@ -84,15 +95,22 @@ function switchTab(panelId) {
   });
 }
 
+function showConfigProblem(message, retry = false) {
+  const status = document.getElementById("config-status");
+  status.textContent = message;
+  status.hidden = !message;
+  document.getElementById("retry-config-save").hidden = !retry;
+}
+
 async function loadConfig() {
+  configLoading = true;
   try {
-    const config = await invoke("load_config");
+    const stored = await invoke("load_config");
+    const config = { ...state.config, ...stored, ...startupPreferenceEdits };
     state.config = config;
     document.getElementById("theme").value = config.theme || "system";
     applyTheme(config.theme || "system");
-    if (config.output_dir) {
-      document.getElementById("output-dir").value = config.output_dir;
-    }
+    if (!startupOutputDraft) document.getElementById("output-dir").value = config.output_dir;
     document.getElementById("preferred-audio-language").value =
       config.preferred_audio_language || "";
     document.getElementById("preferred-video-resolution").value =
@@ -107,18 +125,31 @@ async function loadConfig() {
     if (automaticUpdates && Math.floor(Date.now() / 1000) - lastCheck >= 86400) {
       updateYtDlp(true);
     }
-  } catch (e) {
-    console.error("Failed to load saved config", e);
+  } catch (error) {
+    configLoadFailed = true;
+    showConfigProblem(`Saved preferences could not be loaded. Changes apply for this session only. ${error}`);
+  } finally {
+    configLoading = false;
+    startupPreferenceEdits = {};
+    startupOutputDraft = false;
   }
 }
 
-async function saveConfig(patch) {
+function saveConfig(patch) {
   state.config = { ...state.config, ...patch };
-  try {
-    await invoke("save_config", { config: state.config });
-  } catch (e) {
-    console.error("Failed to save config", e);
-  }
+  if (configLoading) Object.assign(startupPreferenceEdits, patch);
+  configSaveTail = configSaveTail.then(async () => {
+    await configReady;
+    // Preserve the existing file if the app could not read it at startup.
+    if (configLoadFailed) return;
+    try {
+      await invoke("save_config", { config: state.config });
+      showConfigProblem("");
+    } catch (error) {
+      showConfigProblem(`Preferences could not be saved. Your changes are active for this session. ${error}`, true);
+    }
+  });
+  return configSaveTail;
 }
 
 async function checkYtDlp() {
