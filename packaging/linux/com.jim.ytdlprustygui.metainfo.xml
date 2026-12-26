@@ -23,6 +23,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.6.2" date="2026-12-25">
+      <description>
+        <p>Adds searchable download history, playlist folders and optional MusicBrainz MP3 tagging with verified backups and restore. Supports separate AcoustID application and user keys for fingerprint matching.</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-11">
       <description><p>Applies the saved audio language to MP3 downloads and improves recovery from settings errors and stalled format lookups.</p></description>
     </release>
