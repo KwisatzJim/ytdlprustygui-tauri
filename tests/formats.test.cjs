@@ -15,13 +15,14 @@ function setup(downloadResult, cancelResult, dependencies = [], config = {}) {
     if (!elements.has(id)) elements.set(id, {
       id, value: '', innerHTML: '', style: {}, parentElement: { style: {} }, dataset: {},
       listeners: {}, addEventListener(event, listener) { this.listeners[event] = listener; },
-      classList: { toggle() {} }, setAttribute() {},
+      classList: { toggle() {} }, setAttribute() {}, focus() { this.focused = true; },
       appendChild(option) { this.value ||= option.value; },
     });
     return elements.get(id);
   };
   element('url').value = 'https://example.com/a';
   element('output-dir').value = '/tmp/downloads';
+  element('history-panel').hidden = true;
   const context = vm.createContext({
     window: { __TAURI__: { core: { Channel: class {}, invoke: async (command, args) => {
       calls.push({ command, args });
@@ -34,21 +35,28 @@ function setup(downloadResult, cancelResult, dependencies = [], config = {}) {
       if (command === 'update_ytdlp') return { previousVersion: '2026.08.19', currentVersion: '2026.09.01', message: 'updated' };
       if (command === 'open_output_folder') return undefined;
       if (command === 'plugin:clipboard-manager|read_text') return 'https://example.com/b';
+      if (command === 'load_history') return config.history?.() ?? [];
+      if (command === 'music_pending' || command === 'music_tagged') return [];
+      if (command === 'plugin:dialog|message') return config.confirm?.();
+      if (command === 'clear_history') return config.clear?.();
+      if (command === 'plugin:clipboard-manager|write_text') return config.copy?.(args.text);
     } } }, addEventListener(event, listener) { if (event === 'DOMContentLoaded') start = listener; } },
     document: {
       documentElement: { dataset: {} },
       getElementById: element,
       querySelector: () => ({ value: 'video_audio' }),
       querySelectorAll: selector => selector === '.tab-panel'
-        ? [element('download-panel'), element('options-panel')]
+        ? [element('download-panel'), element('history-panel'), element('options-panel')]
         : selector === '[data-tab]'
-          ? [Object.assign(element('download-tab'), { dataset: { tab: 'download-panel' } }), Object.assign(element('options-tab'), { dataset: { tab: 'options-panel' } })]
+          ? ['download', 'history', 'options'].map(name =>
+            Object.assign(element(name + '-tab'), { dataset: { tab: name + '-panel' } }))
           : [],
       createElement: () => ({}),
     },
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
   });
   vm.runInContext(fs.readFileSync('frontend/main.js', 'utf8'), context);
+  vm.runInContext(fs.readFileSync('frontend/history.js', 'utf8'), context);
   return { element, calls, resolveFetch, rejectFetch, start: () => start(), run: code => vm.runInContext(code, context) };
 }
 const formats = { video: [{ id: '137', resolution: '1920x1080' }], audio: [{ id: '140' }] };
@@ -286,6 +294,29 @@ test('completion wins when cancel arrives too late', async () => {
   assert.equal(app.element('status').textContent, 'Download completed successfully');
 });
 
+test('finishing MP3 checks replaces cancellation status and keeps cancel disabled during tagging', async () => {
+  let finish, rejectCancel;
+  const app = setup(new Promise(resolve => { finish = resolve; }),
+    new Promise((resolve, reject) => { rejectCancel = reject; }));
+  app.run(`document.querySelector = () => ({ value: 'audio_only' })`);
+  const running = app.run('startDownload()');
+  await new Promise(resolve => setImmediate(resolve));
+  const request = app.calls.find(call => call.command === 'download').args;
+  request.onProgress.onmessage('Starting download...');
+  const cancelling = app.run('cancelDownload()');
+  request.onProgress.onmessage('Finishing automatic MP3 checks…');
+  request.onProgress.onmessage('Identifying track by sound…');
+  rejectCancel('Already finished');
+  await cancelling;
+  assert.equal(app.element('status').textContent, 'Finishing automatic MP3 checks…');
+  assert.equal(app.element('cancel-btn').disabled, true);
+  await app.run('cancelDownload()');
+  assert.equal(app.calls.filter(call => call.command === 'cancel_download').length, 1);
+  finish('cancelled');
+  await running;
+  assert.match(app.element('status').textContent, /Download cancelled/);
+});
+
 test('failed cancellation can be retried while the download remains active', async () => {
   let finish, rejectCancel;
   const app = setup(new Promise(resolve => { finish = resolve; }), new Promise((resolve, reject) => { rejectCancel = reject; }));
@@ -410,9 +441,186 @@ test('tab switch shows one accessible application section at a time', () => {
   assert.equal(app.element('options-panel').hidden, false);
 });
 
+const historyRecord = {
+  timestamp_ms: Date.UTC(2026, 0, 2, 15, 17),
+  status: 'success',
+  title: '<img onerror="alert(1)">',
+  channel: 'String & Co.',
+  playlist_title: 'First <playlist>',
+  playlist_url: 'https://example.com/list?list=abc',
+  video_url: 'https://example.com/watch?v=one&list=abc',
+  output_path: '/Music/One.mp3',
+};
+
+test('keyboard navigation opens history and displays escaped metadata and complete output paths', async () => {
+  const app = setup(null, null, [], { history: () => [historyRecord] });
+  app.start();
+  app.element('download-tab').listeners.keydown({ key: 'ArrowRight', preventDefault() {} });
+  await new Promise(setImmediate);
+  assert.equal(app.element('history-tab').focused, true);
+  assert.equal(app.element('history-tab').tabIndex, 0);
+  assert.equal(app.element('download-tab').tabIndex, -1);
+  assert.equal(app.element('history-panel').hidden, false);
+  const html = app.element('history-list').innerHTML;
+  assert.doesNotMatch(html, /<img|<playlist>/);
+  assert.match(html, /&lt;img/);
+  assert.match(html, /&lt;playlist&gt;/);
+  assert.match(html, /String &amp; Co./);
+  assert.match(html, /2026-01-02T15:17:00.000Z/);
+  assert.match(html, /Successful/);
+  assert.ok(html.includes('/Music/One.mp3'));
+  assert.match(html, /watch\?v=one&amp;list=abc/);
+  assert.match(html, /list\?list=abc/);
+});
+
+test('history filters, pages and copies the exact selected URL after filtering', async () => {
+  const records = Array.from({ length: 51 }, () => historyRecord);
+  records.push({ ...historyRecord, status: 'failed', title: null, channel: null,
+    playlist_title: null, playlist_url: null, output_path: null, video_url: 'https://example.com/missing' });
+  const app = setup(null, null, [], { history: () => records });
+  app.start();
+  await app.run('historyView.refresh()');
+  assert.equal(app.element('history-more').hidden, false);
+  assert.match(app.element('history-status').textContent, /50 of 52/);
+  app.element('history-more').listeners.click();
+  assert.equal(app.element('history-more').hidden, true);
+  assert.match(app.element('history-status').textContent, /52 of 52/);
+  app.element('history-filter').value = 'failed';
+  app.element('history-filter').listeners.change();
+  assert.match(app.element('history-list').innerHTML, /Failed/);
+  assert.doesNotMatch(app.element('history-list').innerHTML, /Copy playlist URL/);
+  const event = { target: { closest: () => ({ dataset: { copy: 'video_url', index: '0' } }) } };
+  const lastCopy = () => app.calls.filter(call => call.command === 'plugin:clipboard-manager|write_text').at(-1).args.text;
+  await app.element('history-list').listeners.click(event);
+  assert.equal(lastCopy(), 'https://example.com/missing');
+  app.element('history-filter').value = '';
+  app.element('history-search').value = 'PLAYLIST';
+  app.element('history-search').listeners.input();
+  assert.match(app.element('history-status').textContent, /50 of 51/);
+  event.target.closest = () => ({ dataset: { copy: 'playlist_url', index: '0' } });
+  await app.element('history-list').listeners.click(event);
+  assert.equal(lastCopy(), historyRecord.playlist_url);
+  app.element('history-search').value = 'other';
+  app.element('history-search').listeners.input();
+  assert.equal(app.element('history-list').hidden, true);
+  assert.match(app.element('history-status').textContent, /No downloads match/);
+});
+
+test('late history responses cannot overwrite current results and read errors remain visible', async () => {
+  let finish;
+  let first = true;
+  const app = setup(null, null, [], {
+    history: () => {
+      if (first) {
+        first = false;
+        return new Promise(resolve => { finish = resolve; });
+      }
+      return [{ ...historyRecord, status: 'cancelled' }];
+    },
+  });
+  const firstRequest = app.run('historyView.refresh()');
+  await app.run('historyView.refresh()');
+  finish([]);
+  await firstRequest;
+  assert.match(app.element('history-list').innerHTML, /Cancelled/);
+  const failed = setup(null, null, [], { history: () => { throw new Error('unavailable'); } });
+  failed.start();
+  await failed.run('historyView.refresh()');
+  failed.element('history-search').listeners.input();
+  assert.match(failed.element('history-status').textContent, /Could not load history/);
+  assert.equal(failed.element('history-clear').disabled, false);
+});
+
+test('a history read error permits a confirmed reset while a valid empty history disables clearing', async () => {
+  const app = setup(null, null, [], {
+    history: () => { throw new Error('invalid history'); },
+    confirm: () => 'Clear History',
+  });
+  app.start();
+  await app.run('historyView.refresh()');
+  const clear = app.element('history-clear');
+  await clear.listeners.click();
+  assert.equal(app.calls.filter(call => call.command === 'clear_history').length, 1);
+  assert.match(app.element('history-status').textContent, /history is empty/);
+  assert.equal(clear.disabled, true);
+  const empty = setup();
+  await empty.run('historyView.refresh()');
+  assert.equal(empty.element('history-clear').disabled, true);
+});
+
+test('an existing output is marked skipped and retains its location', async () => {
+  const app = setup(null, null, [], { history: () => [historyRecord, { ...historyRecord, status: 'skipped' }] });
+  app.start();
+  await app.run('historyView.refresh()');
+  app.element('history-filter').value = 'skipped';
+  app.element('history-filter').listeners.change();
+  const html = app.element('history-list').innerHTML;
+  assert.match(html, /Skipped/);
+  assert.doesNotMatch(html, /Successful/);
+  assert.ok(html.includes('/Music/One.mp3'));
+});
+
+test('a playlist failure before extraction still shows its URL and result', async () => {
+  const record = { ...historyRecord, status: 'failed', title: null, channel: null,
+    playlist_title: null, video_url: null, output_path: null };
+  const app = setup(null, null, [], { history: () => [record] });
+  await app.run('historyView.refresh()');
+  const html = app.element('history-list').innerHTML;
+  assert.match(html, /Untitled playlist/);
+  assert.match(html, /Failed/);
+  assert.match(html, /Copy playlist URL/);
+  assert.match(html, /No output path recorded/);
+  assert.doesNotMatch(html, /Copy video URL|undefined|null/);
+});
+
+test('a playlist item with no title is identified by its original position', async () => {
+  const record = { ...historyRecord, status: 'failed', playlist_index: 12,
+    title: null, video_url: null, output_path: null };
+  const app = setup(null, null, [], { history: () => [record] });
+  await app.run('historyView.refresh()');
+  const html = app.element('history-list').innerHTML;
+  assert.match(html, /Playlist item 12/);
+  assert.match(html, /First &lt;playlist&gt;/);
+  assert.match(html, /Copy playlist URL/);
+});
+
+test('clearing history requires explicit confirmation and is blocked during downloads', async () => {
+  let answer = 'Cancel';
+  const app = setup(null, null, [], { history: () => [historyRecord], confirm: () => answer });
+  app.start();
+  await app.run('historyView.refresh()');
+  const clear = app.element('history-clear');
+  await clear.listeners.click();
+  assert.equal(app.calls.some(call => call.command === 'clear_history'), false);
+  answer = 'Clear History';
+  app.run('historyView.setDownloading(true)');
+  assert.equal(clear.disabled, true);
+  await clear.listeners.click();
+  assert.equal(app.calls.some(call => call.command === 'clear_history'), false);
+  app.run('historyView.setDownloading(false)');
+  await clear.listeners.click();
+  assert.equal(app.calls.filter(call => call.command === 'clear_history').length, 1);
+  assert.equal(app.element('history-list').hidden, true);
+  assert.equal(clear.disabled, true);
+});
+
+test('a history write warning is separate from download status and the open tab refreshes on completion', async () => {
+  const app = setup(args => {
+    args.onHistoryError.onmessage('History service unavailable');
+    return 'completed';
+  }, null, [], { history: () => [historyRecord] });
+  app.element('history-panel').hidden = false;
+  app.run("state.formatsUrl = 'https://example.com/a'");
+  await app.run('startDownload()');
+  assert.match(app.element('status').textContent, /completed successfully/);
+  assert.match(app.element('history-warning').textContent, /could not be saved/);
+  assert.equal(app.element('history-warning').hidden, false);
+  assert.match(app.element('history-list').innerHTML, /Successful/);
+});
+
 test('tabbed layout keeps every application control uniquely addressable', () => {
   const html = fs.readFileSync('frontend/index.html', 'utf8');
-  for (const id of ['download-panel', 'options-panel', 'url', 'output-dir', 'subtitle-section', 'cookie-source', 'queue-list', 'status']) {
+  for (const id of ['download-panel', 'options-panel', 'history-panel', 'history-tab', 'history-search', 'history-filter', 'history-list', 'history-more', 'history-refresh', 'history-clear', 'url', 'output-dir', 'subtitle-section', 'cookie-source', 'queue-list', 'status']) {
     assert.equal((html.match(new RegExp(`id="${id}"`, 'g')) || []).length, 1, `${id} should appear once`);
   }
 });
@@ -538,4 +746,32 @@ test('audio-only download uses the saved language without fetching formats', asy
   assert.equal(request.audioLanguage, 'es');
   assert.equal(request.audioFormat, null);
   assert.equal(app.calls.some(call => call.command === 'fetch_formats'), false);
+});
+
+test('downloads always receive a music channel and wait for saved tagging preferences for MP3s', async () => {
+  let finishLoading;
+  const pending = new Promise((resolve) => { finishLoading = resolve; });
+  const app = setup('completed', null, [], { load: () => pending });
+  app.run(fs.readFileSync('frontend/music.js', 'utf8'));
+  app.start();
+  app.element('music-key').value = 'test-session';
+  app.element('music-user-key').value = 'test-user';
+  app.run(`document.querySelector = () => ({ value: 'audio_only' })`);
+  const first = app.run('startDownload()');
+  assert.equal(app.calls.some(call => call.command === 'download'), false);
+  finishLoading({ auto_music_tag: true, automatic_ytdlp_updates: false });
+  await first;
+  const mp3 = app.calls.find(call => call.command === 'download').args;
+  assert.equal(mp3.autoMusicTag, true);
+  assert.equal(mp3.musicSessionKey, 'test-session');
+  assert.equal(mp3.musicSessionUserKey, 'test-user');
+  mp3.onMusic.onmessage({ path: '/library/file.mp3', state: 'review', message: 'Multiple albums' });
+  assert.equal(app.element('music-count').textContent, '1');
+  await app.run(`runQueuedDownload({ url: 'https://example.com/b', outputDir: '/tmp', downloadType: 'video_audio' })`);
+  const video = app.calls.filter(call => call.command === 'download')[1].args;
+  assert.equal(video.autoMusicTag, false);
+  assert.equal(video.musicSessionKey, '');
+  assert.equal(video.musicSessionUserKey, '');
+  assert.equal(typeof video.onMusic.onmessage, 'function');
+  assert.doesNotMatch(JSON.stringify(app.calls.filter(call => call.command === 'save_config')), /test-session|test-user/);
 });

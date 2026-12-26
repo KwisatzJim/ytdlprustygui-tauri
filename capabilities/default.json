@@ -7,6 +7,7 @@
     "core:default",
     "core:window:allow-set-size",
     "dialog:default",
-    "clipboard-manager:allow-read-text"
+    "clipboard-manager:allow-read-text",
+    "clipboard-manager:allow-write-text"
   ]
 }

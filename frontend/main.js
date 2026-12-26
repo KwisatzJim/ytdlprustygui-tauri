@@ -26,9 +26,24 @@ let startupOutputDraft = false;
 window.addEventListener("DOMContentLoaded", () => {
   checkDependencies();
   configReady = loadConfig();
-  document.querySelectorAll("[data-tab]").forEach((button) => {
+  const tabs = Array.from(document.querySelectorAll("[data-tab]"));
+  tabs.forEach((button, index) => {
     button.addEventListener("click", () => switchTab(button.dataset.tab));
+    button.addEventListener("keydown", (event) => {
+      const target = {
+        ArrowLeft: (index + tabs.length - 1) % tabs.length,
+        ArrowRight: (index + 1) % tabs.length,
+        Home: 0,
+        End: tabs.length - 1,
+      }[event.key];
+      if (!Number.isInteger(target)) return;
+      event.preventDefault();
+      tabs[target].focus();
+      switchTab(tabs[target].dataset.tab);
+    });
   });
+  historyView.setup();
+  window.musicView?.setup();
   document.getElementById("retry-config-save").addEventListener("click", () => saveConfig({}));
   document.getElementById("theme").addEventListener("change", (e) => {
     applyTheme(e.target.value);
@@ -92,7 +107,10 @@ function switchTab(panelId) {
     const selected = button.dataset.tab === panelId;
     button.classList.toggle("active", selected);
     button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
   });
+  if (panelId === "history-panel") historyView.refresh();
+  if (panelId === "music-panel") window.musicView?.show();
 }
 
 function showConfigProblem(message, retry = false) {
@@ -108,6 +126,7 @@ async function loadConfig() {
     const stored = await invoke("load_config");
     const config = { ...state.config, ...stored, ...startupPreferenceEdits };
     state.config = config;
+    window.musicView?.loadPreferences(config);
     document.getElementById("theme").value = config.theme || "system";
     applyTheme(config.theme || "system");
     if (!startupOutputDraft) document.getElementById("output-dir").value = config.output_dir;
@@ -449,7 +468,7 @@ function renderTable(containerId, caption, formats, cols) {
 
 async function cancelDownload() {
   const download = state.activeDownload;
-  if (!download || download.cancelling) return;
+  if (!download || download.cancelling || download.finishingTags) return;
   download.cancelling = true;
   document.getElementById("cancel-btn").disabled = true;
   setStatus("Cancelling download...", "warn");
@@ -457,7 +476,7 @@ async function cancelDownload() {
     await invoke("cancel_download", { downloadId: download.id });
     // The running download reports the final result after its processes stop.
   } catch (e) {
-    if (state.activeDownload !== download) return;
+    if (state.activeDownload !== download || download.finishingTags) return;
     download.cancelling = false;
     document.getElementById("cancel-btn").disabled = false;
     setStatus(`Could not cancel: ${e}`, "err");
@@ -560,6 +579,7 @@ async function runQueuedDownload(job) {
   setProcessing(true, true);
   const download = { id: String(job.queueId), cancelling: false, job };
   state.activeDownload = download;
+  historyView.setDownloading(true);
   renderQueue();
   const cancelButton = document.getElementById("cancel-btn");
   cancelButton.style.display = "inline-block";
@@ -569,14 +589,30 @@ async function runQueuedDownload(job) {
   try {
     const onProgress = new Channel();
     onProgress.onmessage = (message) => {
-      if (acceptingProgress && !download.cancelling) {
+      if (!acceptingProgress) return;
+      if (message === "Finishing automatic MP3 checks…") {
+        download.finishingTags = true;
+        cancelButton.disabled = true;
+        setStatus(message, "warn");
+      } else if (!download.cancelling && !download.finishingTags) {
         cancelButton.disabled = false;
         setStatus(message, "warn");
       }
     };
+    const onHistoryError = new Channel();
+    onHistoryError.onmessage = historyView.reportSaveError;
+    const onMusic = new Channel();
+    onMusic.onmessage = (result) => window.musicView?.downloadResult(result);
+    if (downloadType === "audio_only" && configLoading) await configReady;
+    const music = downloadType === "audio_only" ? await window.musicView?.beforeDownload() : null;
     const outcome = await invoke("download", {
       downloadId: download.id,
       onProgress,
+      onHistoryError,
+      onMusic,
+      autoMusicTag: music?.autoMusicTag === true,
+      musicSessionKey: music?.musicSessionKey || "",
+      musicSessionUserKey: music?.musicSessionUserKey || "",
       url,
       outputDir,
       downloadType,
@@ -600,6 +636,8 @@ async function runQueuedDownload(job) {
   } finally {
     acceptingProgress = false;
     state.activeDownload = null;
+    historyView.setDownloading(false);
+    if (downloadType === "audio_only") window.musicView?.afterDownload();
     renderQueue();
     cancelButton.style.display = "none";
     cancelButton.disabled = true;

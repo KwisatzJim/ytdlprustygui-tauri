@@ -1,7 +1,19 @@
+mod autotag;
+mod catalog;
+mod history;
+mod keychain;
+mod music;
+mod restore;
+mod tags;
+
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path, process::{Output, Stdio}};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use std::{
+    fs, io,
+    path::Path,
+    process::{Output, Stdio},
+};
 use tauri::Manager;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
@@ -53,9 +65,12 @@ fn subtitle_args(options: Option<&SubtitleOptions>) -> Result<Vec<String>, Strin
         SubtitleSource::Both => args.extend(["--write-subs".into(), "--write-auto-subs".into()]),
     }
     args.extend([
-        "--sub-langs".into(), languages.into(),
-        "--sub-format".into(), "srt/best".into(),
-        "--convert-subs".into(), "srt".into(),
+        "--sub-langs".into(),
+        languages.into(),
+        "--sub-format".into(),
+        "srt/best".into(),
+        "--convert-subs".into(),
+        "srt".into(),
     ]);
     if options.embed {
         args.push("--embed-subs".into());
@@ -72,11 +87,19 @@ struct MediaExtras {
 }
 
 fn media_extra_args(options: Option<&MediaExtras>) -> Vec<&'static str> {
-    let Some(options) = options else { return Vec::new(); };
+    let Some(options) = options else {
+        return Vec::new();
+    };
     let mut args = Vec::new();
-    if options.embed_thumbnail { args.push("--embed-thumbnail"); }
-    if options.save_thumbnail { args.push("--write-thumbnail"); }
-    if options.embed_metadata { args.push("--embed-metadata"); }
+    if options.embed_thumbnail {
+        args.push("--embed-thumbnail");
+    }
+    if options.save_thumbnail {
+        args.push("--write-thumbnail");
+    }
+    if options.embed_metadata {
+        args.push("--embed-metadata");
+    }
     args
 }
 
@@ -123,22 +146,30 @@ struct CookieOptions {
 }
 
 fn cookie_args(options: Option<&CookieOptions>) -> Result<Vec<String>, String> {
-    let Some(options) = options else { return Ok(Vec::new()); };
+    let Some(options) = options else {
+        return Ok(Vec::new());
+    };
     match options.source {
         CookieSource::Browser => {
             let browser = options.browser.ok_or("Choose a browser for cookies")?;
-            Ok(vec!["--cookies-from-browser".into(), browser.yt_dlp_name().into()])
+            Ok(vec![
+                "--cookies-from-browser".into(),
+                browser.yt_dlp_name().into(),
+            ])
         }
         CookieSource::File => {
             let path = options.path.as_deref().unwrap_or("").trim();
             let metadata = fs::metadata(path)
                 .map_err(|error| format!("The selected cookie file is unavailable: {error}"))?;
-            if !metadata.is_file() { return Err("The selected cookie path is not a file".into()); }
+            if !metadata.is_file() {
+                return Err("The selected cookie path is not a file".into());
+            }
             use std::io::BufRead;
             let file = fs::File::open(path)
                 .map_err(|error| format!("Could not read the selected cookie file: {error}"))?;
             let mut header = String::new();
-            std::io::BufReader::new(file).read_line(&mut header)
+            std::io::BufReader::new(file)
+                .read_line(&mut header)
                 .map_err(|error| format!("Could not read the selected cookie file: {error}"))?;
             let header = header.trim_end_matches(['\r', '\n']);
             if header != "# HTTP Cookie File" && header != "# Netscape HTTP Cookie File" {
@@ -160,14 +191,20 @@ fn explain_cookie_error(error: String, options: Option<&CookieOptions>) -> Strin
     ) && error.contains("Operation not permitted")
         && error.contains("Cookies.binarycookies");
     if safari_permission_error {
-        return format!("{error}\nmacOS blocked access to Safari cookies. Use a Netscape cookie file or another browser, or grant Full Disk Access to YT-DLP Rusty GUI in System Settings → Privacy & Security and restart the app.");
+        return format!(
+            "{error}\nmacOS blocked access to Safari cookies. Use a Netscape cookie file or another browser, or grant Full Disk Access to YT-DLP Rusty GUI in System Settings → Privacy & Security and restart the app."
+        );
     }
-    if error.to_lowercase().contains("could not find") && error.to_lowercase().contains("cookies database") {
+    if error.to_lowercase().contains("could not find")
+        && error.to_lowercase().contains("cookies database")
+    {
         let browser = options
             .and_then(|options| options.browser)
             .map(CookieBrowser::yt_dlp_name)
             .unwrap_or("selected browser");
-        return format!("{error}\nThe {browser} profile could not be accessed. On macOS this may mean browser data is blocked by Privacy & Security even when the profile exists. Grant Full Disk Access to YT-DLP Rusty GUI and restart it, or select a Netscape cookie file.");
+        return format!(
+            "{error}\nThe {browser} profile could not be accessed. On macOS this may mean browser data is blocked by Privacy & Security even when the profile exists. Grant Full Disk Access to YT-DLP Rusty GUI and restart it, or select a Netscape cookie file."
+        );
     }
     error
 }
@@ -192,9 +229,15 @@ struct AppConfig {
     automatic_ytdlp_updates: bool,
     #[serde(default)]
     last_ytdlp_update_check: Option<u64>,
+    #[serde(default)]
+    auto_music_lookup: bool,
+    #[serde(default)]
+    auto_music_tag: bool,
 }
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -228,10 +271,14 @@ fn load_config(app: tauri::AppHandle) -> Result<AppConfig, String> {
 }
 
 fn save_config_file(path: &Path, config: &AppConfig) -> Result<(), String> {
-    use std::io::Write;
-
     let data = serde_json::to_vec_pretty(config)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
+    save_snapshot(path, &data, "config")
+}
+
+fn save_snapshot(path: &Path, data: &[u8], label: &str) -> Result<(), String> {
+    use std::io::Write;
+
     static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -242,20 +289,20 @@ fn save_config_file(path: &Path, config: &AppConfig) -> Result<(), String> {
     }
     let (temporary, mut file) = loop {
         let id = NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed);
-        let temporary = path.with_file_name(format!(".config-{}-{id}.tmp", std::process::id()));
+        let temporary = path.with_file_name(format!(".{label}-{}-{id}.tmp", std::process::id()));
         match options.open(&temporary) {
             Ok(file) => break (temporary, file),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("Failed to stage config: {error}")),
+            Err(error) => return Err(format!("Failed to stage {label}: {error}")),
         }
     };
 
-    let written = file.write_all(&data).and_then(|()| file.sync_all());
+    let written = file.write_all(data).and_then(|()| file.sync_all());
     drop(file);
     let result = written.and_then(|()| fs::rename(&temporary, path));
     if let Err(error) = result {
         let _ = fs::remove_file(temporary);
-        return Err(format!("Failed to save config: {error}"));
+        return Err(format!("Failed to save {label}: {error}"));
     }
     Ok(())
 }
@@ -339,12 +386,18 @@ fn dependency_detail(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 fn dependency_version_arg(executable: &str) -> &'static str {
-    if executable == "yt-dlp" { "--version" } else { "-version" }
+    if executable == "yt-dlp" {
+        "--version"
+    } else {
+        "-version"
+    }
 }
 
 async fn dependency_status(name: &'static str, executable: &'static str) -> DependencyStatus {
     let mut command = tokio::process::Command::new(executable);
-    command.strip_appimage_env().arg(dependency_version_arg(executable));
+    command
+        .strip_appimage_env()
+        .arg(dependency_version_arg(executable));
     match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await {
         Ok(Ok(output)) if output.status.success() => DependencyStatus {
             name,
@@ -405,7 +458,9 @@ fn ytdlp_update_method(executable: &std::path::Path) -> YtDlpUpdateMethod {
     }
 }
 
-async fn command_output(mut command: tokio::process::Command) -> Result<std::process::Output, String> {
+async fn command_output(
+    mut command: tokio::process::Command,
+) -> Result<std::process::Output, String> {
     command.strip_appimage_env();
     tokio::time::timeout(std::time::Duration::from_secs(300), command.output())
         .await
@@ -414,7 +469,11 @@ async fn command_output(mut command: tokio::process::Command) -> Result<std::pro
 }
 
 fn update_message(output: &std::process::Output) -> String {
-    let bytes = if output.stdout.is_empty() { &output.stderr } else { &output.stdout };
+    let bytes = if output.stdout.is_empty() {
+        &output.stderr
+    } else {
+        &output.stdout
+    };
     String::from_utf8_lossy(bytes)
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -433,7 +492,8 @@ async fn update_ytdlp() -> Result<YtDlpUpdateResult, String> {
         let mut command = tokio::process::Command::new("which");
         command.arg("yt-dlp");
         command
-    }).await?;
+    })
+    .await?;
     if !which_output.status.success() {
         return Err("Could not locate the active yt-dlp executable".into());
     }
@@ -444,27 +504,44 @@ async fn update_ytdlp() -> Result<YtDlpUpdateResult, String> {
     }
 
     let output = match method {
-        YtDlpUpdateMethod::Homebrew => command_output({
-            let mut command = tokio::process::Command::new("brew");
-            command.args(["upgrade", "yt-dlp"]);
-            command
-        }).await?,
-        YtDlpUpdateMethod::SelfUpdate => command_output({
-            let mut command = tokio::process::Command::new("yt-dlp");
-            command.arg("-U");
-            command
-        }).await?,
+        YtDlpUpdateMethod::Homebrew => {
+            command_output({
+                let mut command = tokio::process::Command::new("brew");
+                command.args(["upgrade", "yt-dlp"]);
+                command
+            })
+            .await?
+        }
+        YtDlpUpdateMethod::SelfUpdate => {
+            command_output({
+                let mut command = tokio::process::Command::new("yt-dlp");
+                command.arg("-U");
+                command
+            })
+            .await?
+        }
         YtDlpUpdateMethod::Apt => unreachable!(),
     };
     let message = update_message(&output);
     if !output.status.success() {
-        return Err(format!("yt-dlp update failed: {}", if message.is_empty() { output.status.to_string() } else { message }));
+        return Err(format!(
+            "yt-dlp update failed: {}",
+            if message.is_empty() {
+                output.status.to_string()
+            } else {
+                message
+            }
+        ));
     }
     let current_version = check_ytdlp()?;
     Ok(YtDlpUpdateResult {
         previous_version,
         current_version,
-        message: if message.is_empty() { "Update check completed".into() } else { message },
+        message: if message.is_empty() {
+            "Update check completed".into()
+        } else {
+            message
+        },
     })
 }
 
@@ -497,7 +574,11 @@ async fn open_output_folder(path: String) -> Result<(), String> {
             .await
             .map_err(|_| "Opening the download folder timed out".to_string())?
             .map_err(|error| format!("Could not open the download folder: {error}"))?;
-        if status.success() { Ok(()) } else { Err(format!("Could not open the download folder ({status})")) }
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("Could not open the download folder ({status})"))
+        }
     }
 }
 
@@ -518,9 +599,9 @@ fn check_ytdlp() -> Result<String, String> {
             "yt-dlp returned an error: {}",
             String::from_utf8_lossy(&output.stderr)
         )),
-        Err(_) => Err(
-            "yt-dlp not found. Please install yt-dlp and make sure it's on your PATH.".into(),
-        ),
+        Err(_) => {
+            Err("yt-dlp not found. Please install yt-dlp and make sure it's on your PATH.".into())
+        }
     }
 }
 
@@ -638,10 +719,15 @@ async fn read_format_pipe(
     name: &str,
 ) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    reader.take((limit + 1) as u64).read_to_end(&mut bytes).await
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await
         .map_err(|error| format!("Could not read yt-dlp {name}: {error}"))?;
     if bytes.len() > limit {
-        return Err(format!("yt-dlp {name} exceeded the format lookup size limit."));
+        return Err(format!(
+            "yt-dlp {name} exceeded the format lookup size limit."
+        ));
     }
     Ok(bytes)
 }
@@ -659,9 +745,17 @@ async fn run_format_probe(
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| format!("Failed to execute yt-dlp: {error}"))?;
-    let pid = child.id().ok_or("Format lookup process ID is unavailable")?;
-    let stdout = child.stdout.take().ok_or("Format lookup output pipe is unavailable")?;
-    let stderr = child.stderr.take().ok_or("Format lookup error pipe is unavailable")?;
+    let pid = child
+        .id()
+        .ok_or("Format lookup process ID is unavailable")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("Format lookup output pipe is unavailable")?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or("Format lookup error pipe is unavailable")?;
     // Reap after both pipes close so the leader's PID cannot be reused while
     // an inherited pipe still keeps its process group in use.
     let output = tokio::time::timeout(limits.timeout, async {
@@ -669,23 +763,38 @@ async fn run_format_probe(
             read_format_pipe(stdout, limits.metadata_bytes, "format metadata"),
             read_format_pipe(stderr, limits.diagnostic_bytes, "diagnostics"),
         )?;
-        let status = child.wait().await.map_err(|error| format!("Failed to wait for yt-dlp: {error}"))?;
-        Ok::<_, String>(Output { status, stdout, stderr })
-    }).await;
+        let status = child
+            .wait()
+            .await
+            .map_err(|error| format!("Failed to wait for yt-dlp: {error}"))?;
+        Ok::<_, String>(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+    .await;
 
     let reason = match output {
         Ok(Ok(output)) => return Ok(output),
         Ok(Err(error)) => error,
-        Err(_) => format!("Format lookup timed out after {} seconds. Try fetching formats again.", limits.timeout.as_secs()),
+        Err(_) => format!(
+            "Format lookup timed out after {} seconds. Try fetching formats again.",
+            limits.timeout.as_secs()
+        ),
     };
     let stopped = tokio::time::timeout(Duration::from_secs(2), async {
         if let Err(error) = stop_ytdlp_tree(pid).await {
             let _ = child.kill().await;
             return Err(error);
         }
-        child.wait().await.map_err(|error| format!("Could not finish stopping yt-dlp: {error}"))?;
+        child
+            .wait()
+            .await
+            .map_err(|error| format!("Could not finish stopping yt-dlp: {error}"))?;
         Ok(())
-    }).await;
+    })
+    .await;
     match stopped {
         Ok(Ok(())) => Err(reason),
         Ok(Err(error)) => Err(format!("{reason} {error}")),
@@ -694,7 +803,10 @@ async fn run_format_probe(
 }
 
 #[tauri::command]
-async fn fetch_formats(url: String, cookies: Option<CookieOptions>) -> Result<FormatsResult, String> {
+async fn fetch_formats(
+    url: String,
+    cookies: Option<CookieOptions>,
+) -> Result<FormatsResult, String> {
     let url = url.trim().to_string();
     if url.is_empty() {
         return Err("Please enter a URL first".into());
@@ -716,7 +828,10 @@ async fn fetch_formats(url: String, cookies: Option<CookieOptions>) -> Result<Fo
 
     if !output.status.success() {
         return Err(explain_cookie_error(
-            format!("Failed to fetch formats: {}", String::from_utf8_lossy(&output.stderr)),
+            format!(
+                "Failed to fetch formats: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
             cookies.as_ref(),
         ));
     }
@@ -748,11 +863,14 @@ async fn fetch_formats(url: String, cookies: Option<CookieOptions>) -> Result<Fo
             continue;
         }
 
-        let resolution = f.resolution.clone().unwrap_or_else(|| match (f.width, f.height) {
-            (Some(w), Some(h)) => format!("{}x{}", w as i64, h as i64),
-            _ if is_video => "unknown".to_string(),
-            _ => "audio only".to_string(),
-        });
+        let resolution = f
+            .resolution
+            .clone()
+            .unwrap_or_else(|| match (f.width, f.height) {
+                (Some(w), Some(h)) => format!("{}x{}", w as i64, h as i64),
+                _ if is_video => "unknown".to_string(),
+                _ => "audio only".to_string(),
+            });
 
         let mut description = build_description(&f, is_video, is_audio);
         // language_preference >= 5 is yt-dlp/YouTube's way of marking a track
@@ -793,24 +911,47 @@ async fn fetch_formats(url: String, cookies: Option<CookieOptions>) -> Result<Fo
     Ok(FormatsResult { video, audio })
 }
 
-// Drain both pipes while yt-dlp runs, retaining only a short diagnostic tail.
-// Progress can be written to either pipe, depending on yt-dlp's configuration.
+// Drain output while yt-dlp runs, retaining only a short diagnostic tail.
 async fn read_download_output(
     reader: impl AsyncRead + Unpin,
     on_progress: &impl Fn(String),
+    mut recorder: Option<&mut history::Recorder>,
 ) -> Result<String, String> {
     let mut lines = BufReader::new(reader).split(b'\n');
     let mut tail = std::collections::VecDeque::new();
-    while let Some(bytes) = lines.next_segment().await
-        .map_err(|e| format!("Failed to read download output: {e}"))? {
+    while let Some(bytes) = lines
+        .next_segment()
+        .await
+        .map_err(|e| format!("Failed to read download output: {e}"))?
+    {
         let line = String::from_utf8_lossy(&bytes).trim().to_string();
-        if line.is_empty() { continue; }
-        if ["[download]", "[Merger]", "[ExtractAudio]", "[VideoRemuxer]", "[Fixup]", "[Metadata]", "[EmbedThumbnail]"]
-            .iter().any(|prefix| line.starts_with(prefix)) {
+        if line.is_empty() {
+            continue;
+        }
+        if recorder
+            .as_deref_mut()
+            .is_some_and(|history| history.consume(&line))
+        {
+            continue;
+        }
+        if [
+            "[download]",
+            "[Merger]",
+            "[ExtractAudio]",
+            "[VideoRemuxer]",
+            "[Fixup]",
+            "[Metadata]",
+            "[EmbedThumbnail]",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+        {
             on_progress(line.chars().take(2000).collect());
         }
         tail.push_back(line.chars().take(2000).collect::<String>());
-        if tail.len() > 20 { tail.pop_front(); }
+        if tail.len() > 20 {
+            tail.pop_front();
+        }
     }
     Ok(tail.into_iter().collect::<Vec<_>>().join("\n"))
 }
@@ -828,16 +969,26 @@ struct DownloadGuard<'a>(&'a DownloadState);
 
 impl Drop for DownloadGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.0.0.lock() { *active = None; }
+        if let Ok(mut active) = self.0.0.lock() {
+            *active = None;
+        }
     }
 }
 
 impl DownloadState {
-    fn begin(&self, id: String) -> Result<(DownloadGuard<'_>, tokio::sync::oneshot::Receiver<()>), String> {
+    fn begin(
+        &self,
+        id: String,
+    ) -> Result<(DownloadGuard<'_>, tokio::sync::oneshot::Receiver<()>), String> {
         let mut active = self.0.lock().map_err(|_| "Download state is unavailable")?;
-        if active.is_some() { return Err("A download is already running".into()); }
+        if active.is_some() {
+            return Err("A download is already running".into());
+        }
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        *active = Some(ActiveDownload { id, cancel: Some(sender) });
+        *active = Some(ActiveDownload {
+            id,
+            cancel: Some(sender),
+        });
         Ok((DownloadGuard(self), receiver))
     }
 
@@ -846,25 +997,35 @@ impl DownloadState {
         let Some(download) = active.as_mut().filter(|download| download.id == id) else {
             return Ok(false);
         };
-        if let Some(sender) = download.cancel.take() { let _ = sender.send(()); }
+        if let Some(sender) = download.cancel.take() {
+            return Ok(sender.send(()).is_ok());
+        }
         Ok(true)
     }
 }
 
 #[tauri::command]
-fn cancel_download(download_id: String, downloads: tauri::State<'_, DownloadState>) -> Result<bool, String> {
+fn cancel_download(
+    download_id: String,
+    downloads: tauri::State<'_, DownloadState>,
+) -> Result<bool, String> {
     downloads.cancel(&download_id)
 }
 
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum DownloadOutcome { Completed, Cancelled }
+enum DownloadOutcome {
+    Completed,
+    Cancelled,
+}
 
 async fn stop_ytdlp_tree(pid: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
         let group = i32::try_from(pid).map_err(|_| "Invalid download process ID")?;
-        if group <= 1 { return Err("Invalid download process group".into()); }
+        if group <= 1 {
+            return Err("Invalid download process group".into());
+        }
         // SAFETY: this is the positive PID returned by spawn for our own child,
         // made leader of a separate group below. A negative PID targets that group.
         if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
@@ -877,65 +1038,98 @@ async fn stop_ytdlp_tree(pid: u32) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let system_root = std::env::var_os("SystemRoot").ok_or("Windows system directory is unavailable")?;
-        let output = tokio::process::Command::new(std::path::PathBuf::from(system_root).join("System32/taskkill.exe"))
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output().await.map_err(|e| format!("Could not stop yt-dlp: {e}"))?;
-        if output.status.success() { Ok(()) } else {
-            Err(format!("Could not stop yt-dlp: {}", String::from_utf8_lossy(&output.stderr)))
+        let system_root =
+            std::env::var_os("SystemRoot").ok_or("Windows system directory is unavailable")?;
+        let output = tokio::process::Command::new(
+            std::path::PathBuf::from(system_root).join("System32/taskkill.exe"),
+        )
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .output()
+        .await
+        .map_err(|e| format!("Could not stop yt-dlp: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Could not stop yt-dlp: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ))
         }
     }
     #[cfg(not(any(unix, windows)))]
-    { let _ = pid; Err("Cancellation is not supported on this platform".into()) }
+    {
+        let _ = pid;
+        Err("Cancellation is not supported on this platform".into())
+    }
 }
 
 async fn run_download(
     mut cmd: tokio::process::Command,
     on_progress: impl Fn(String),
     cancel: tokio::sync::oneshot::Receiver<()>,
+    recorder: Option<&mut history::Recorder>,
 ) -> Result<DownloadOutcome, String> {
     #[cfg(unix)]
     cmd.process_group(0);
+    // A playlist can fail several items before either reader is scheduled.
+    // Share one pipe so yt-dlp's item markers and errors stay in write order.
+    let (reader, writer) =
+        io::pipe().map_err(|e| format!("Could not open download output pipe: {e}"))?;
+    let stderr = writer
+        .try_clone()
+        .map_err(|e| format!("Could not duplicate download output pipe: {e}"))?;
+    #[cfg(unix)]
+    let reader: std::os::fd::OwnedFd = reader.into();
+    #[cfg(windows)]
+    let reader: std::os::windows::io::OwnedHandle = reader.into();
+    let output = tokio::process::ChildStdout::from_std(reader.into())
+        .map_err(|e| format!("Could not read download output pipe: {e}"))?;
     let mut child = cmd
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(writer)
+        .stderr(stderr)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Failed to execute yt-dlp: {e}"))?;
+    // Close the parent's copies of both writers so the reader can reach EOF.
+    drop(cmd);
     let pid = child.id().ok_or("Download process ID is unavailable")?;
     on_progress("Starting download...".into());
-    let stdout = child.stdout.take().ok_or("Download output pipe is unavailable")?;
-    let stderr = child.stderr.take().ok_or("Download error pipe is unavailable")?;
-    let finished = tokio::select! {
-        biased;
-        output = async { tokio::join!(
-            read_download_output(stdout, &on_progress),
-            read_download_output(stderr, &on_progress),
+    let output = async {
+        tokio::join!(
+            read_download_output(output, &on_progress, recorder),
             child.wait(),
-        ) } => Some(output),
+        )
+    };
+    tokio::pin!(output);
+    let (details, status) = tokio::select! {
+        biased;
+        result = &mut output => result,
         _ = async {
             // Dropping a sender is not a request to cancel.
             if cancel.await.is_err() { std::future::pending::<()>().await; }
-        } => None,
-    };
-    let Some((stdout, stderr, status)) = finished else {
-        stop_ytdlp_tree(pid).await?;
-        child.wait().await.map_err(|e| format!("Failed to finish cancellation: {e}"))?;
-        return Ok(DownloadOutcome::Cancelled);
+        } => {
+            stop_ytdlp_tree(pid).await?;
+            // Preserve completed playlist items still buffered in the pipe.
+            let (_, status) = tokio::time::timeout(Duration::from_secs(2), &mut output)
+                .await.map_err(|_| "Timed out draining download output after cancellation")?;
+            status.map_err(|e| format!("Failed to finish cancellation: {e}"))?;
+            return Ok(DownloadOutcome::Cancelled);
+        },
     };
     let status = status.map_err(|e| format!("Failed to wait for yt-dlp: {e}"))?;
-    let stdout = stdout?;
-    let stderr = stderr?;
+    let details = details?;
     if status.success() {
         Ok(DownloadOutcome::Completed)
     } else {
-        let details = if stderr.is_empty() { stdout } else { stderr };
         Err(format!("Download failed ({status}): {details}"))
     }
 }
 
 async fn check_media_tool(name: &str, mut command: tokio::process::Command) -> Result<(), String> {
-    command.strip_appimage_env().arg("-version").kill_on_drop(true);
+    command
+        .strip_appimage_env()
+        .arg("-version")
+        .kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
         .await.map_err(|_| format!("{name} did not respond within 5 seconds. Check its installation and try again."))?
         .map_err(|e| {
@@ -946,8 +1140,14 @@ async fn check_media_tool(name: &str, mut command: tokio::process::Command) -> R
             }
         })?;
     if !output.status.success() {
-        let details = String::from_utf8_lossy(&output.stderr).chars().take(1000).collect::<String>();
-        return Err(format!("{name} failed its version check ({}). Check its installation. {details}", output.status));
+        let details = String::from_utf8_lossy(&output.stderr)
+            .chars()
+            .take(1000)
+            .collect::<String>();
+        return Err(format!(
+            "{name} failed its version check ({}). Check its installation. {details}",
+            output.status
+        ));
     }
     Ok(())
 }
@@ -957,21 +1157,50 @@ async fn check_media_tools() -> Result<(), String> {
         check_media_tool("FFmpeg", tokio::process::Command::new("ffmpeg")),
         check_media_tool("FFprobe", tokio::process::Command::new("ffprobe")),
     );
-    let errors: Vec<_> = [ffmpeg, ffprobe].into_iter().filter_map(Result::err).collect();
-    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
+    let errors: Vec<_> = [ffmpeg, ffprobe]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
 }
 
 fn mp3_source_selector(language: Option<&str>) -> String {
     let fallback = "bestaudio/best";
     // The language picker uses two-letter codes. Treat unknown saved values
     // like no preference and keep them out of yt-dlp's selector syntax.
-    let Some(code) = language.filter(|code| {
-        code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic())
-    }) else {
+    let Some(code) = language
+        .filter(|code| code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()))
+    else {
         return fallback.to_owned();
     };
     let filter = format!("[language~='(?i)^{}(?:-|$)']", code.to_ascii_lowercase());
     format!("bestaudio{filter}/best{filter}/{fallback}")
+}
+
+fn mp3_output_args(output_dir: &str) -> [String; 10] {
+    // Only the folder name is shortened and sanitized. Preserve the original
+    // playlist title for history and tags. An absent playlist gives an empty
+    // folder component, so singles land directly in the selected directory.
+    let root = output_dir.replace('%', "%%");
+    [
+        "--parse-metadata".into(),
+        "%(playlist_title,playlist|).170B:gui_playlist_folder".into(),
+        "--parse-metadata".into(),
+        "%(playlist_id|).64B:gui_playlist_key".into(),
+        "--replace-in-metadata".into(),
+        "gui_playlist_folder".into(),
+        // yt-dlp escapes path separators but can leave "." and ".." intact.
+        r#"^[.\s\x00-\x1f\x7f]+|[/\\:*?"<>|]"#.into(),
+        "_".into(),
+        "-o".into(),
+        format!(
+            "{root}/%(gui_playlist_folder|)S%(gui_playlist_key& [{{}}]|)S/%(playlist_index&{{:02d}} - |)s%(title)s.%(ext)s"
+        ),
+    ]
 }
 
 #[tauri::command]
@@ -987,6 +1216,12 @@ async fn download(
     media_extras: Option<MediaExtras>,
     cookies: Option<CookieOptions>,
     on_progress: tauri::ipc::Channel<String>,
+    on_history_error: tauri::ipc::Channel<String>,
+    auto_music_tag: Option<bool>,
+    music_session_key: Option<String>,
+    music_session_user_key: Option<String>,
+    on_music: tauri::ipc::Channel<autotag::Notice>,
+    app: tauri::AppHandle,
     download_id: String,
     downloads: tauri::State<'_, DownloadState>,
 ) -> Result<DownloadOutcome, String> {
@@ -1000,56 +1235,100 @@ async fn download(
         return Err("Please select an output directory".into());
     }
 
-    let mut cmd = tokio::process::Command::new("yt-dlp");
-    cmd.strip_appimage_env();
-    cmd.args(["--newline", "--progress", "--no-colors"]);
-    cmd.args(media_extra_args(media_extras.as_ref()));
-    cmd.args(cookie_args(cookies.as_ref())?);
-
-    match download_type.as_str() {
-        "video_audio" => {
-            let vf = video_format.unwrap_or_default();
-            let af = audio_format.unwrap_or_default();
-            if vf.is_empty() || af.is_empty() {
-                return Err("Please fetch and select both video and audio formats".into());
-            }
-            cmd.args(subtitle_args(subtitles.as_ref())?);
-            cmd.args([
-                // Match fetch_formats: these format IDs belong to one video.
-                "--no-playlist",
-                "-f",
-                &format!("{vf}+{af}"),
-                "-o",
-                &format!("{output_dir}/%(title)s.%(ext)s"),
-                "--merge-output-format",
-                "mp4",
-                "--",
-                &url,
-            ]);
-        }
-        "audio_only" => {
-            cmd.args([
-                "-f",
-                &mp3_source_selector(audio_language.as_deref()),
-                "-x",
-                "--audio-format",
-                "mp3",
-                "--audio-quality",
-                audio_quality.unwrap_or_default().mp3_quality(),
-                "-o",
-                &format!("{output_dir}/%(title)s.%(ext)s"),
-                "--",
-                &url,
-            ]);
-        }
-        other => return Err(format!("Unknown download type: {other}")),
-    }
-
-    check_media_tools().await?;
     let (_guard, cancel) = downloads.begin(download_id)?;
-    run_download(cmd, |message| { let _ = on_progress.send(message); }, cancel)
+    let mut recorder = history::Recorder::new(&url, &output_dir, history::file(&app));
+    let tagging = download_type == "audio_only" && auto_music_tag == Some(true);
+    let worker = if tagging {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        recorder.music = Some(autotag::Sender::new(&app, sender, on_music.clone()));
+        let handle = app.clone();
+        let progress = on_progress.clone();
+        Some(tauri::async_runtime::spawn_blocking(move || {
+            autotag::run(
+                handle,
+                receiver,
+                music_session_key.unwrap_or_default(),
+                music_session_user_key.unwrap_or_default(),
+                on_music,
+                progress,
+            );
+        }))
+    } else {
+        None
+    };
+    let outcome = async {
+        let mut cmd = tokio::process::Command::new("yt-dlp");
+        cmd.strip_appimage_env();
+        cmd.args(["--newline", "--progress", "--no-colors"]);
+        history::add_print_options(&mut cmd);
+        cmd.args(media_extra_args(media_extras.as_ref()));
+        cmd.args(cookie_args(cookies.as_ref())?);
+
+        match download_type.as_str() {
+            "video_audio" => {
+                let vf = video_format.unwrap_or_default();
+                let af = audio_format.unwrap_or_default();
+                if vf.is_empty() || af.is_empty() {
+                    return Err("Please fetch and select both video and audio formats".into());
+                }
+                cmd.args(subtitle_args(subtitles.as_ref())?);
+                cmd.args([
+                    // Match fetch_formats: these format IDs belong to one video.
+                    "--no-playlist",
+                    "-f",
+                    &format!("{vf}+{af}"),
+                    "-o",
+                    &format!("{output_dir}/%(title)s.%(ext)s"),
+                    "--merge-output-format",
+                    "mp4",
+                    "--",
+                    &url,
+                ]);
+            }
+            "audio_only" => {
+                if tagging {
+                    cmd.arg("--no-overwrites");
+                }
+                cmd.args(mp3_output_args(&output_dir));
+                cmd.args([
+                    "-f",
+                    &mp3_source_selector(audio_language.as_deref()),
+                    "-x",
+                    "--audio-format",
+                    "mp3",
+                    "--audio-quality",
+                    audio_quality.unwrap_or_default().mp3_quality(),
+                    "--",
+                    &url,
+                ]);
+            }
+            other => return Err(format!("Unknown download type: {other}")),
+        }
+
+        check_media_tools().await?;
+        run_download(
+            cmd,
+            |message| {
+                let _ = on_progress.send(message);
+            },
+            cancel,
+            Some(&mut recorder),
+        )
         .await
         .map_err(|error| explain_cookie_error(error, cookies.as_ref()))
+    }
+    .await;
+    if let Err(error) = recorder.finish(&outcome) {
+        let _ = on_history_error.send(error);
+    }
+    // finish consumes the recorder, closing its channel even on cancellation.
+    if let Some(worker) = worker {
+        let _ = on_progress.send("Finishing automatic MP3 checks…".into());
+        if worker.await.is_err() {
+            let _ = on_history_error.send("Music checks interrupted. Check recent MP3s.".into());
+        }
+    }
+    outcome
 }
 
 fn path_after_marker(output: &[u8], marker: &str) -> Option<String> {
@@ -1094,6 +1373,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(DownloadState::default())
+        .manage(music::Session::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
@@ -1105,7 +1385,23 @@ pub fn run() {
             download,
             cancel_download,
             load_config,
-            save_config
+            save_config,
+            history::load_history,
+            history::clear_history,
+            restore::music_tagged,
+            restore::music_restore,
+            autotag::music_pending,
+            autotag::music_dismiss,
+            music::music_pick,
+            music::music_tools,
+            keychain::acoustid_status,
+            keychain::acoustid_save,
+            keychain::acoustid_forget,
+            music::music_recent,
+            music::music_inspect,
+            music::music_lookup,
+            music::music_art,
+            music::music_apply
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1113,15 +1409,20 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{mp3_source_selector, AppConfig, AudioQuality, Theme};
+    use super::{AppConfig, AudioQuality, Theme, mp3_source_selector};
 
-    struct FixtureDirectory(std::path::PathBuf);
+    pub(super) struct FixtureDirectory(pub(super) std::path::PathBuf);
 
     impl FixtureDirectory {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let path = std::env::temp_dir().join(format!("rustygui-{name}-{}-{timestamp}", std::process::id()));
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "rustygui-{name}-{}-{timestamp}",
+                std::process::id()
+            ));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -1137,8 +1438,13 @@ mod tests {
     #[tokio::test]
     async fn format_probe_captures_both_pipes_within_the_limits() {
         let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", "printf '{\"formats\":[]}'; printf 'fixture diagnostic' >&2; exit 5"]);
-        let output = super::run_format_probe(command, super::FORMAT_PROBE_LIMITS).await.unwrap();
+        command.args([
+            "-c",
+            "printf '{\"formats\":[]}'; printf 'fixture diagnostic' >&2; exit 5",
+        ]);
+        let output = super::run_format_probe(command, super::FORMAT_PROBE_LIMITS)
+            .await
+            .unwrap();
         assert_eq!(output.status.code(), Some(5));
         assert_eq!(output.stdout, br#"{"formats":[]}"#);
         assert_eq!(output.stderr, b"fixture diagnostic");
@@ -1148,8 +1454,14 @@ mod tests {
     #[tokio::test]
     async fn format_probe_rejects_excess_metadata_or_diagnostics() {
         for (script, expected) in [
-            ("printf 'too much metadata'; exec /bin/sleep 30", "format metadata"),
-            ("printf 'too many diagnostics' >&2; exec /bin/sleep 30", "diagnostics"),
+            (
+                "printf 'too much metadata'; exec /bin/sleep 30",
+                "format metadata",
+            ),
+            (
+                "printf 'too many diagnostics' >&2; exec /bin/sleep 30",
+                "diagnostics",
+            ),
         ] {
             let mut command = tokio::process::Command::new("/bin/sh");
             command.args(["-c", script]);
@@ -1161,7 +1473,10 @@ mod tests {
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 super::run_format_probe(command, limits),
-            ).await.expect("overflow should end the lookup promptly").unwrap_err();
+            )
+            .await
+            .expect("overflow should end the lookup promptly")
+            .unwrap_err();
             assert!(error.contains(expected), "{error}");
             assert!(error.contains("size limit"), "{error}");
         }
@@ -1174,56 +1489,84 @@ mod tests {
         let fixture = FixtureDirectory::new("probe");
         let child_pid = fixture.0.join("child.pid");
         let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", r#"/bin/sleep 30 & printf '%s' "$!" > "$1"; exit 0"#, "--"])
+        command
+            .args([
+                "-c",
+                r#"/bin/sleep 30 & printf '%s' "$!" > "$1"; exit 0"#,
+                "--",
+            ])
             .arg(&child_pid);
         let limits = super::FormatProbeLimits {
             timeout: Duration::from_millis(500),
             ..super::FORMAT_PROBE_LIMITS
         };
-        let error = tokio::time::timeout(Duration::from_secs(4), super::run_format_probe(command, limits))
-            .await.expect("lookup should return with descendant holding the pipes").unwrap_err();
+        let error = tokio::time::timeout(
+            Duration::from_secs(4),
+            super::run_format_probe(command, limits),
+        )
+        .await
+        .expect("lookup should return with descendant holding the pipes")
+        .unwrap_err();
         assert!(error.contains("timed out"), "{error}");
         let pid = std::fs::read_to_string(child_pid).unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let output = tokio::process::Command::new("/bin/ps")
-                    .args(["-p", &pid, "-o", "stat="]).output().await.unwrap();
+                    .args(["-p", &pid, "-o", "stat="])
+                    .output()
+                    .await
+                    .unwrap();
                 let state = String::from_utf8_lossy(&output.stdout);
                 if !output.status.success() || state.trim().starts_with('Z') {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("the process group must stop");
+        })
+        .await
+        .expect("the process group must stop");
     }
 
     #[test]
     fn configuration_publication_replaces_complete_snapshots_and_cleans_failed_staging() {
         let fixture = FixtureDirectory::new("config");
         let path = fixture.0.join("config.json");
-        let config = AppConfig { theme: Theme::Dark, ..AppConfig::default() };
+        let config = AppConfig {
+            theme: Theme::Dark,
+            ..AppConfig::default()
+        };
         super::save_config_file(&path, &config).unwrap();
-        let replacement = AppConfig { theme: Theme::Light, ..config };
+        let replacement = AppConfig {
+            theme: Theme::Light,
+            ..config
+        };
         super::save_config_file(&path, &replacement).unwrap();
         assert_eq!(super::load_config_file(&path).unwrap().theme, Theme::Light);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
 
         let backup = fixture.0.join("previous.json");
         std::fs::rename(&path, &backup).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert!(super::save_config_file(&path, &replacement).is_err());
-        assert_eq!(super::load_config_file(&backup).unwrap().theme, Theme::Light);
+        assert_eq!(
+            super::load_config_file(&backup).unwrap().theme,
+            Theme::Light
+        );
         assert!(path.is_dir());
         assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 2);
     }
 
     #[test]
     fn login_shell_path_ignores_startup_noise() {
-        let output = b"shell greeting\n__RUSTYGUI_PATH_MARKER__/home/linuxbrew/.linuxbrew/bin:/usr/bin\n";
+        let output =
+            b"shell greeting\n__RUSTYGUI_PATH_MARKER__/home/linuxbrew/.linuxbrew/bin:/usr/bin\n";
         assert_eq!(
             super::path_after_marker(output, "__RUSTYGUI_PATH_MARKER__").as_deref(),
             Some("/home/linuxbrew/.linuxbrew/bin:/usr/bin")
@@ -1234,8 +1577,14 @@ mod tests {
 
     #[test]
     fn dependency_version_uses_one_bounded_line() {
-        assert_eq!(super::dependency_detail(b"2026.09.04\nextra\n", b""), "2026.09.04");
-        assert_eq!(super::dependency_detail(b"", b"ffmpeg version 8.0\nmore"), "ffmpeg version 8.0");
+        assert_eq!(
+            super::dependency_detail(b"2026.09.04\nextra\n", b""),
+            "2026.09.04"
+        );
+        assert_eq!(
+            super::dependency_detail(b"", b"ffmpeg version 8.0\nmore"),
+            "ffmpeg version 8.0"
+        );
         assert_eq!(super::dependency_version_arg("yt-dlp"), "--version");
         assert_eq!(super::dependency_version_arg("ffmpeg"), "-version");
         assert_eq!(super::dependency_version_arg("ffprobe"), "-version");
@@ -1244,22 +1593,44 @@ mod tests {
     #[test]
     fn updater_uses_the_installation_owner() {
         use super::YtDlpUpdateMethod;
-        assert_eq!(super::ytdlp_update_method(std::path::Path::new("/opt/homebrew/Cellar/yt-dlp/2026/bin/yt-dlp")), YtDlpUpdateMethod::Homebrew);
-        assert_eq!(super::ytdlp_update_method(std::path::Path::new("/usr/bin/yt-dlp")), YtDlpUpdateMethod::Apt);
-        assert_eq!(super::ytdlp_update_method(std::path::Path::new("/home/jim/.local/bin/yt-dlp")), YtDlpUpdateMethod::SelfUpdate);
+        assert_eq!(
+            super::ytdlp_update_method(std::path::Path::new(
+                "/opt/homebrew/Cellar/yt-dlp/2026/bin/yt-dlp"
+            )),
+            YtDlpUpdateMethod::Homebrew
+        );
+        assert_eq!(
+            super::ytdlp_update_method(std::path::Path::new("/usr/bin/yt-dlp")),
+            YtDlpUpdateMethod::Apt
+        );
+        assert_eq!(
+            super::ytdlp_update_method(std::path::Path::new("/home/jim/.local/bin/yt-dlp")),
+            YtDlpUpdateMethod::SelfUpdate
+        );
     }
 
     #[test]
     fn open_folder_requires_an_existing_directory() {
         assert!(super::existing_folder("").is_err());
-        assert!(super::existing_folder("Cargo.toml").unwrap_err().contains("not a folder"));
-        assert_eq!(super::existing_folder(".").unwrap(), std::path::PathBuf::from("."));
+        assert!(
+            super::existing_folder("Cargo.toml")
+                .unwrap_err()
+                .contains("not a folder")
+        );
+        assert_eq!(
+            super::existing_folder(".").unwrap(),
+            std::path::PathBuf::from(".")
+        );
     }
 
     #[tokio::test]
     async fn missing_media_tool_has_actionable_error() {
-        let missing = std::env::temp_dir().join("rustygui-nonexistent-tools").join("ffmpeg-not-installed");
-        let error = super::check_media_tool("FFmpeg", tokio::process::Command::new(missing)).await.unwrap_err();
+        let missing = std::env::temp_dir()
+            .join("rustygui-nonexistent-tools")
+            .join("ffmpeg-not-installed");
+        let error = super::check_media_tool("FFmpeg", tokio::process::Command::new(missing))
+            .await
+            .unwrap_err();
         assert!(error.contains("FFmpeg was not found"));
         assert!(error.contains("PATH"));
     }
@@ -1297,32 +1668,48 @@ mod tests {
     #[tokio::test]
     async fn cancellation_stops_the_downloader_and_its_child() {
         let mut cmd = tokio::process::Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 30 & child=$!; printf '[download] child:%s\\n' \"$child\"; wait"]);
+        cmd.args([
+            "-c",
+            "sleep 30 & child=$!; printf '[download] child:%s\\n' \"$child\"; wait",
+        ]);
         let (sender, cancel) = tokio::sync::oneshot::channel();
         let sender = std::sync::Mutex::new(Some(sender));
         let child_pid = std::sync::Mutex::new(None);
-        let running = super::run_download(cmd, |line| {
-            if let Some(pid) = line.strip_prefix("[download] child:") {
-                *child_pid.lock().unwrap() = Some(pid.parse::<u32>().unwrap());
-                sender.lock().unwrap().take().unwrap().send(()).unwrap();
-            }
-        }, cancel);
+        let running = super::run_download(
+            cmd,
+            |line| {
+                if let Some(pid) = line.strip_prefix("[download] child:") {
+                    *child_pid.lock().unwrap() = Some(pid.parse::<u32>().unwrap());
+                    sender.lock().unwrap().take().unwrap().send(()).unwrap();
+                }
+            },
+            cancel,
+            None,
+        );
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), running)
-            .await.expect("cancellation should finish promptly").unwrap();
+            .await
+            .expect("cancellation should finish promptly")
+            .unwrap();
         assert_eq!(outcome, super::DownloadOutcome::Cancelled);
         let pid = child_pid.lock().unwrap().unwrap();
         // A killed orphan can briefly remain as a zombie until the OS reaps it.
         let stopped = async {
             loop {
                 let status = tokio::process::Command::new("/bin/ps")
-                    .args(["-p", &pid.to_string(), "-o", "stat="]).output().await.unwrap();
+                    .args(["-p", &pid.to_string(), "-o", "stat="])
+                    .output()
+                    .await
+                    .unwrap();
                 let state = String::from_utf8_lossy(&status.stdout);
-                if !status.status.success() || state.trim().starts_with('Z') { break; }
+                if !status.status.success() || state.trim().starts_with('Z') {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         };
         tokio::time::timeout(std::time::Duration::from_secs(2), stopped)
-            .await.expect("conversion child must also stop");
+            .await
+            .expect("conversion child must also stop");
     }
 
     #[cfg(unix)]
@@ -1331,7 +1718,12 @@ mod tests {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args(["-c", "exit 0"]);
         let (_sender, receiver) = tokio::sync::oneshot::channel();
-        assert_eq!(super::run_download(cmd, |_| {}, receiver).await.unwrap(), super::DownloadOutcome::Completed);
+        assert_eq!(
+            super::run_download(cmd, |_| {}, receiver, None)
+                .await
+                .unwrap(),
+            super::DownloadOutcome::Completed
+        );
     }
 
     #[tokio::test]
@@ -1345,23 +1737,35 @@ mod tests {
             sent.borrow_mut().take().unwrap().send(()).unwrap();
         };
         let producer = async {
-            writer.write_all(b"[download] 25% at 2MiB/s\n").await.unwrap();
+            writer
+                .write_all(b"[download] 25% at 2MiB/s\n")
+                .await
+                .unwrap();
             // The reader must send progress before EOF, not buffer until exit.
             received.await.unwrap();
             writer.shutdown().await.unwrap();
         };
-        let (output, _) = tokio::join!(super::read_download_output(reader, &callback), producer);
+        let (output, _) = tokio::join!(
+            super::read_download_output(reader, &callback, None),
+            producer
+        );
         assert!(output.unwrap().contains("25%"));
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn downloader_drains_both_pipes_and_preserves_failure() {
+    async fn downloader_drains_both_streams_and_preserves_failure() {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args(["-c", "printf '[download] 50%%\\n'; printf '[ExtractAudio] converting\\nERROR: conversion failed\\n' >&2; exit 1"]);
         let progress = std::sync::Mutex::new(Vec::new());
         let (_sender, cancel) = tokio::sync::oneshot::channel();
-        let result = super::run_download(cmd, |line| progress.lock().unwrap().push(line), cancel).await;
+        let result = super::run_download(
+            cmd,
+            |line| progress.lock().unwrap().push(line),
+            cancel,
+            None,
+        )
+        .await;
         assert!(result.unwrap_err().contains("conversion failed"));
         let messages = progress.lock().unwrap();
         assert!(messages.iter().any(|line| line.contains("50%")));
@@ -1370,12 +1774,68 @@ mod tests {
 
     #[tokio::test]
     async fn diagnostics_are_bounded_and_non_utf8_is_tolerated() {
-        let mut data = (0..100).map(|i| format!("line {i}\n")).collect::<String>().into_bytes();
+        let mut data = (0..100)
+            .map(|i| format!("line {i}\n"))
+            .collect::<String>()
+            .into_bytes();
         data.extend_from_slice(b"invalid: \xff\n");
-        let output = super::read_download_output(data.as_slice(), &|_| {}).await.unwrap();
+        let output = super::read_download_output(data.as_slice(), &|_| {}, None)
+            .await
+            .unwrap();
         assert_eq!(output.lines().count(), 20);
         assert!(output.contains("line 99"));
         assert!(output.contains("invalid:"));
+    }
+
+    #[test]
+    fn mp3_template_preserves_literal_output_directory_and_track_name() {
+        let args = super::mp3_output_args("/tmp/100% Audio");
+        assert_eq!(
+            args.last().unwrap(),
+            "/tmp/100%% Audio/%(gui_playlist_folder|)S%(gui_playlist_key& [{}]|)S/%(playlist_index&{:02d} - |)s%(title)s.%(ext)s"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires yt-dlp on PATH for local metadata simulation"]
+    fn mp3_playlist_dirs_stay_under_the_chosen_output_folder() {
+        let fixture = FixtureDirectory::new("playlist-paths");
+        let root = fixture.0.join("100% Audio");
+        let info_file = fixture.0.join("track.json");
+        for (playlist, folder) in [
+            (None, ""),
+            (Some("Release (2026)"), "Release (2026)"),
+            (Some("A / B"), "A _ B"),
+            (Some(".."), "_"),
+            (Some("../Escape"), "__Escape"),
+            (Some("現代音楽"), "現代音楽"),
+        ] {
+            let info = serde_json::json!({
+                "id": "local",
+                "title": "Silent",
+                "url": "file:///local-fixture.wav",
+                "ext": "wav",
+                "playlist_title": playlist,
+            });
+            std::fs::write(&info_file, info.to_string()).unwrap();
+            let output = std::process::Command::new("yt-dlp")
+                .args(["--ignore-config", "--simulate", "--print", "filename"])
+                .args(super::mp3_output_args(root.to_str().unwrap()))
+                .arg("--load-info-json")
+                .arg(&info_file)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let path = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(
+                std::path::Path::new(path.trim()),
+                root.join(folder).join("Silent.wav")
+            );
+        }
     }
 
     #[test]
@@ -1383,8 +1843,10 @@ mod tests {
         for language in [None, Some(""), Some("en]/best")] {
             assert_eq!(mp3_source_selector(language), "bestaudio/best");
         }
-        assert_eq!(mp3_source_selector(Some("EN")),
-            "bestaudio[language~='(?i)^en(?:-|$)']/best[language~='(?i)^en(?:-|$)']/bestaudio/best");
+        assert_eq!(
+            mp3_source_selector(Some("EN")),
+            "bestaudio[language~='(?i)^en(?:-|$)']/best[language~='(?i)^en(?:-|$)']/bestaudio/best"
+        );
     }
 
     #[test]
@@ -1394,9 +1856,8 @@ mod tests {
         assert!(config.automatic_ytdlp_updates);
         assert_eq!(config.last_ytdlp_update_check, None);
         config.preferred_audio_quality = AudioQuality::Low;
-        let restored: AppConfig = serde_json::from_str(
-            &serde_json::to_string(&config).unwrap(),
-        ).unwrap();
+        let restored: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(restored.preferred_audio_quality, AudioQuality::Low);
         assert_eq!(AudioQuality::High.mp3_quality(), "0");
         assert_eq!(AudioQuality::Low.mp3_quality(), "9");
@@ -1405,9 +1866,9 @@ mod tests {
 
     #[test]
     fn resolution_preference_is_backward_compatible_and_round_trips() {
-        let mut config: AppConfig = serde_json::from_str(
-            r#"{"output_dir":"/tmp/videos","preferred_audio_language":"en"}"#,
-        ).unwrap();
+        let mut config: AppConfig =
+            serde_json::from_str(r#"{"output_dir":"/tmp/videos","preferred_audio_language":"en"}"#)
+                .unwrap();
         assert_eq!(config.preferred_video_resolution, None);
         assert_eq!(config.theme, Theme::System);
         config.theme = Theme::Dark;
@@ -1433,7 +1894,10 @@ mod tests {
         assert!(args.contains(&"--write-auto-subs".to_string()));
         assert!(args.contains(&"--embed-subs".to_string()));
         assert!(!args.iter().any(|arg| arg == "--no-keep-subs"));
-        assert!(args.windows(2).any(|pair| pair == ["--sub-langs", "en.*,es"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--sub-langs", "en.*,es"])
+        );
 
         let separate = super::SubtitleOptions {
             embed: false,
@@ -1458,7 +1922,6 @@ mod tests {
         assert!(super::subtitle_args(Some(&options)).is_err());
     }
 
-
     #[test]
     fn thumbnail_and_metadata_options_are_independent() {
         let options = super::MediaExtras {
@@ -1474,10 +1937,12 @@ mod tests {
             save_thumbnail: true,
             ..Default::default()
         };
-        assert_eq!(super::media_extra_args(Some(&separate)), vec!["--write-thumbnail"]);
+        assert_eq!(
+            super::media_extra_args(Some(&separate)),
+            vec!["--write-thumbnail"]
+        );
         assert!(super::media_extra_args(None).is_empty());
     }
-
 
     #[test]
     fn browser_cookie_sources_use_supported_fixed_names() {
@@ -1495,19 +1960,23 @@ mod tests {
 
     #[test]
     fn cookie_files_require_netscape_header() {
-        let path = std::env::temp_dir().join(format!("rustygui-cookies-{}.txt", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("rustygui-cookies-{}.txt", std::process::id()));
         std::fs::write(&path, "not a cookie jar\n").unwrap();
         let options = super::CookieOptions {
             source: super::CookieSource::File,
             browser: None,
             path: Some(path.to_string_lossy().into()),
         };
-        assert!(super::cookie_args(Some(&options)).unwrap_err().contains("Netscape"));
+        assert!(
+            super::cookie_args(Some(&options))
+                .unwrap_err()
+                .contains("Netscape")
+        );
         std::fs::write(&path, "# Netscape HTTP Cookie File\n").unwrap();
         assert_eq!(super::cookie_args(Some(&options)).unwrap()[0], "--cookies");
         std::fs::remove_file(path).unwrap();
     }
-
 
     #[test]
     fn safari_permission_errors_explain_macos_fix() {
@@ -1524,7 +1993,6 @@ mod tests {
         assert!(error.contains("Netscape cookie file"));
     }
 
-
     #[test]
     fn missing_browser_profile_errors_explain_cookie_choices() {
         let options = super::CookieOptions {
@@ -1540,5 +2008,4 @@ mod tests {
         assert!(error.contains("Full Disk Access"));
         assert!(error.contains("Netscape cookie file"));
     }
-
 }

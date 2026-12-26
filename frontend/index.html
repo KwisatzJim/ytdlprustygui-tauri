@@ -17,8 +17,11 @@
 
     <nav class="tabs" role="tablist" aria-label="Application sections">
       <button id="download-tab" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="download-panel" data-tab="download-panel">Download</button>
-      <button id="options-tab" class="tab" type="button" role="tab" aria-selected="false" aria-controls="options-panel" data-tab="options-panel">Options</button>
+      <button id="history-tab" class="tab" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="history-panel" data-tab="history-panel">Download History</button>
+      <button id="music-tab" class="tab" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="music-panel" data-tab="music-panel">MusicBrainz <span id="music-count" hidden></span></button>
+      <button id="options-tab" class="tab" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="options-panel" data-tab="options-panel">Options</button>
     </nav>
+    <p id="history-warning" class="compact-hint var-err" role="alert" hidden></p>
 
     <div id="download-panel" class="tab-panel" role="tabpanel" aria-labelledby="download-tab">
       <div class="panel">
@@ -47,7 +50,7 @@
           <label class="radio"><input type="radio" name="download-type" value="video_audio" checked /> Video+Audio (MP4)</label>
           <label class="radio"><input type="radio" name="download-type" value="audio_only" /> Audio Only (MP3)</label>
         </section>
-        <p id="playlist-note" class="hint" hidden>A playlist URL downloads every item as a separate MP3.</p>
+        <p id="playlist-note" class="hint" hidden>Playlist and release MP3s go in a folder named after the playlist or release. Single tracks stay in the selected folder.</p>
 
         <section id="format-section">
           <div class="row"><button id="fetch-btn">Fetch Formats</button></div>
@@ -74,11 +77,119 @@
         <section class="row status-row" role="status" aria-live="polite">
           <strong>Status:</strong><span id="status">Checking required tools...</span>
         </section>
+        <p id="music-progress" class="compact-hint" role="status" aria-live="polite"></p>
       </div>
 
       <section id="format-lists" style="display:none">
         <details><summary>Available Video Formats</summary><div id="video-format-table"></div></details>
         <details><summary>Available Audio Formats</summary><div id="audio-format-table"></div></details>
+      </section>
+    </div>
+
+    <div id="history-panel" class="tab-panel" role="tabpanel" aria-labelledby="history-tab" hidden>
+      <section class="panel">
+        <div class="history-tools">
+          <label for="history-search" class="visually-hidden">Search download history</label>
+          <input id="history-search" type="search" placeholder="Search titles, playlists, channels, files, URLs or errors" autocomplete="off" />
+          <label for="history-filter" class="visually-hidden">Filter by download result</label>
+          <select id="history-filter">
+            <option value="">All results</option>
+            <option value="success">Successful</option>
+            <option value="failed">Failed</option>
+            <option value="cancelled">Cancelled</option>
+            <option value="skipped">Skipped</option>
+          </select>
+          <button id="history-refresh" type="button">Refresh</button>
+          <button id="history-clear" type="button" disabled>Clear History</button>
+        </div>
+        <p id="history-status" class="compact-hint" role="status" aria-live="polite"></p>
+        <div id="history-list" role="region" aria-label="Download records" tabindex="0" hidden></div>
+        <button id="history-more" type="button" hidden>Show more</button>
+      </section>
+    </div>
+
+    <div id="music-panel" class="tab-panel" role="tabpanel" aria-labelledby="music-tab" hidden>
+      <section class="panel">
+        <div class="music-toolbar">
+          <button id="music-add" type="button">Choose MP3s</button>
+          <label class="check"><input id="music-auto-tag" type="checkbox" /> Tag new MP3s automatically</label>
+          <label class="check"><input id="music-auto" type="checkbox" /> Look up new MP3s automatically</label>
+        </div>
+        <p id="music-auto-note" class="compact-hint" hidden>Use AcoustID and MusicBrainz to tag confident matches and save a backup. Check other matches here. This replaces automatic text lookup.</p>
+        <p class="compact-hint">Search sends track details to MusicBrainz. Fingerprinting sends a summary of the sound and its duration to AcoustID.</p>
+        <details id="music-acoustid" class="music-acoustid">
+          <summary>AcoustID settings</summary>
+          <div class="compact-field">
+            <label for="music-key">Application key</label>
+            <input id="music-key" type="password" autocomplete="off" spellcheck="false" aria-describedby="music-key-status" />
+            <button id="music-key-save" type="button" hidden disabled>Save to Keychain</button>
+            <button id="music-key-forget" type="button" hidden disabled>Forget key…</button>
+          </div>
+          <p id="music-key-status" class="compact-hint" role="status" aria-live="polite">Checking key storage…</p>
+          <div class="compact-field">
+            <label for="music-user-key">User key</label>
+            <input id="music-user-key" type="password" autocomplete="off" spellcheck="false" aria-describedby="music-user-key-status" />
+            <button id="music-user-key-save" type="button" hidden disabled>Save to Keychain</button>
+            <button id="music-user-key-forget" type="button" hidden disabled>Forget key…</button>
+          </div>
+          <p id="music-user-key-status" class="compact-hint" role="status" aria-live="polite">Checking key storage…</p>
+          <p id="music-tools" class="compact-hint">Identification by sound requires fpcalc.</p>
+          <p class="compact-hint">Sound identification and automatic tagging require both keys. Register an application at acoustid.org/new-application and find your user key at acoustid.org/api-key.</p>
+        </details>
+        <details class="music-tagged" id="music-tagged">
+          <summary>Automatically Tagged <span id="music-tagged-count"></span></summary>
+          <p id="music-tagged-status" class="compact-hint" role="status" aria-live="polite"></p>
+          <div id="music-tagged-list" role="list" aria-label="Automatically tagged MP3s"></div>
+        </details>
+        <div class="music-toolbar" id="music-filter" hidden>
+          <label class="check"><input id="music-all" type="checkbox" /> Show all recent MP3s</label>
+          <span id="music-summary" class="compact-hint" role="status" aria-live="polite"></span>
+        </div>
+        <p id="music-notice" class="compact-hint" role="status" aria-live="polite"></p>
+        <div class="music-workspace" id="music-workspace" hidden>
+          <section class="music-files" aria-label="MP3 files">
+            <h2>Files</h2>
+            <div id="music-list" role="group" aria-label="MP3 files"></div>
+          </section>
+          <section class="music-review" aria-label="Track details">
+            <div class="music-file-header">
+              <p id="music-file" class="music-path"></p>
+              <button id="music-dismiss" type="button" hidden>Dismiss review</button>
+              <button id="music-refresh" type="button">Refresh tags</button>
+            </div>
+            <form id="music-search">
+              <div class="music-fields">
+                <label>Artist<input type="text" id="music-artist" autocomplete="off" maxlength="250" /></label>
+                <label>Title<input type="text" id="music-title" autocomplete="off" maxlength="250" /></label>
+                <label>Album<input type="text" id="music-album" autocomplete="off" maxlength="250" /></label>
+              </div>
+              <div class="music-toolbar">
+                <button id="music-submit" type="submit">Search MusicBrainz</button>
+                <button id="music-fingerprint" type="button">Identify by sound</button>
+              </div>
+            </form>
+            <p id="music-review-reason" class="compact-hint var-warn" hidden></p>
+            <p id="music-status" class="compact-hint" role="status" aria-live="polite"></p>
+            <div id="music-result" hidden>
+              <label class="music-match">Release<select id="music-match"></select></label>
+              <p id="music-reason" class="compact-hint"></p>
+              <div class="music-comparison">
+                <div id="music-artwork"></div>
+                <table id="music-tags">
+                  <caption class="visually-hidden">Current and proposed MP3 tags</caption>
+                  <thead><tr><th scope="col">Tag</th><th scope="col">Current</th><th scope="col">Proposed</th></tr></thead>
+                  <tbody id="music-values"></tbody>
+                </table>
+              </div>
+              <p id="music-art-note" class="compact-hint"></p>
+              <label class="check" id="music-include-art" hidden><input type="checkbox" id="music-art" checked /> Add cover art</label>
+              <div class="music-toolbar">
+                <button id="music-fill" type="button">Fill missing tags</button>
+                <button id="music-replace" type="button">Correct existing tags…</button>
+              </div>
+            </div>
+          </section>
+        </div>
       </section>
     </div>
 
@@ -146,6 +257,8 @@
     </div>
   </main>
   <script src="main.js"></script>
+  <script src="history.js"></script>
+  <script src="music.js"></script>
   <script src="window-size.js"></script>
 </body>
 </html>
