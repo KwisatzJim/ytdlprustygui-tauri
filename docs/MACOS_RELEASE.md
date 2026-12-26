@@ -1,24 +1,28 @@
-# macOS release candidate
+# Universal macOS releases
 
-Build this package on macOS from the repository root:
+Use a Mac with Xcode, an unlocked Developer ID Application certificate and private key, Rust and Tauri CLI 2. Install both targets once.
 
 ```sh
-cargo tauri build --bundles app dmg -- --locked
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
 ```
 
-The current configuration signs the complete app bundle ad hoc (`signingIdentity: "-"`). This does not provide Developer ID signing or Apple notarization.
+Use an existing notarytool Keychain profile or create one with `xcrun notarytool store-credentials "MyProfile"` and follow the prompts. Store only the profile name in `~/.config/ytdlprustygui/notary-profile` as one line of plain text. Alternatively set `NOTARY_PROFILE` for the build. If multiple signing identities exist, set `SIGNING_IDENTITY` to the full certificate name.
+
+Run this from the repository root for a release that you authorize submitting to Apple.
+
+```sh
+scripts/build-signed-dmg.sh --notarize
+```
+
+The script builds the universal app with Tauri signing deferred, then applies Developer ID signing with hardened runtime and a secure timestamp. It sends an app archive and the signed disk image to Apple separately. It staples both tickets, verifies Gatekeeper acceptance, mounts the image read-only to check the bundled app, and writes SHA256SUMS. The early Tauri message about skipping signing applies only to the intermediate bundle. No Apple password environment variables are required.
+
+Omit `--notarize` for signing alone. This skips Apple submissions and Gatekeeper acceptance checks. Use `OUTPUT_DIR` to change the destination parent from `target/macos-distribution`. Each run creates a fresh directory. For an already built universal bundle of the current version, set `APP_PATH` to its absolute path.
 
 ## Install and test
 
-1. Open the generated DMG under `target/release/bundle/dmg/`.
-2. Copy **YT-DLP Rusty GUI.app** to Applications. Quit any older running copy before opening this one.
-3. Install yt-dlp, FFmpeg, and FFprobe as described in the README. These are not bundled.
-4. If macOS blocks this unnotarized build, review **System Settings → Privacy & Security → Open Anyway** for the app you just attempted to open. See [Apple’s instructions](https://support.apple.com/en-us/102445).
-5. Test a video download, an MP3 download, progress, cancellation, saved preferences, themes, and window growth after fetching formats.
+Open the verified DMG and drag the app to Applications after quitting the previous version. Install yt-dlp, FFmpeg and FFprobe following the README. Sound matching also needs Chromaprint (fpcalc) and separate AcoustID application and user keys. A change of signing identity may prompt for Keychain access. Test preferences, history, MP3 processing, restore and cancellation on each supported architecture.
 
-Test the actual packaged app, not `cargo tauri dev`. A second Apple-silicon Mac is a useful additional check. Intel Macs require a separate or universal build.
-
-## Verification record
+## Historical 0.3.0 verification record
 
 Verified on 2026-09-18:
 
